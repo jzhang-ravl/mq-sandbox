@@ -138,7 +138,6 @@ test('CI that never starts: wait, dispatch again, then pause (never remove the P
   assert.equal(at(2).type, 'idle');
   assert.equal(at(8).type, 'dispatch');
   assert.equal(at(25).type, 'pause');
-  assert.equal(at(25, { actionsHealthy: false }).type, 'idle');
 });
 
 test('CI running past the timeout is cancelled, never removed (it is re-run as an infra failure)', () => {
@@ -287,12 +286,6 @@ test('infra failure: full re-run, without using the flake retry', () => {
   assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'fail', 'fail']) } }))[0].type, 'dequeue');
 });
 
-test('infra failure while GitHub reports an Actions incident: hold, keep the PR', () => {
-  const [a] = decide(snap({ actionsHealthy: false, prs: [pr(1)], tests: { 1: red(['infra', 'infra']) } }));
-  assert.equal(a.type, 'idle');
-  assert.match(a.reason, /holding #1/);
-});
-
 test('repeated infra failures: the queue pauses after the budget, the PR keeps its place', () => {
   assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra']) } }))[0].type, 'rerun');
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra', 'infra']) } }));
@@ -308,9 +301,7 @@ test('nothing an outage can cause removes a PR', () => {
     red(['infra', 'infra', 'infra', 'infra', 'infra']),                                       // keeps failing
   ];
   for (const t of cases) {
-    for (const actionsHealthy of [true, false, null]) {
-      assert.ok(!types(decide(snap({ actionsHealthy, prs: [pr(1)], tests: { 1: t } }))).includes('dequeue'));
-    }
+    assert.ok(!types(decide(snap({ prs: [pr(1)], tests: { 1: t } }))).includes('dequeue'));
   }
 });
 
@@ -319,9 +310,4 @@ test('a queued run waits for a runner without a timeout', () => {
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
   assert.equal(a.type, 'idle');
   assert.match(a.reason, /waiting for a runner/);
-});
-
-test('a slow run during an Actions incident is cancelled but the PR stays', () => {
-  const t = testFor(1, { run: run({ startedAt: ago(25) }) });
-  assert.deepEqual(types(decide(snap({ actionsHealthy: false, prs: [pr(1)], tests: { 1: t } }))), ['cancel', 'idle']);
 });

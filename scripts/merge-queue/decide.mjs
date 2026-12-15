@@ -3,7 +3,7 @@
 // (labels, the mq/<pr> branch and its parents, CI runs on that branch).
 //
 // Snapshot shape:
-//   config, now (ms), paused (bool), mainSha, actionsHealthy (true | false | null = unknown)
+//   config, now (ms), paused (bool), mainSha
 //   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
 //             checks: { <name>: { status, conclusion, url } },
 //             prCi: { runId, url, base, tree, checks } | null }]   (what the PR's own CI tested)
@@ -146,17 +146,13 @@ function nextStep(pr, test, s) {
   const run = test.run;
   const minutes = (since) => (now - Date.parse(since)) / 60000;
 
-  const actionsDown = s.actionsHealthy === false;
-  const hold = { type: 'idle', reason: `GitHub Actions is reporting problems; holding #${n} until it recovers` };
-
   // No run yet: the dispatch may have been lost. Never the PR's fault, so it is
   // never removed for this. Dispatch again, and pause if CI never starts at all.
   if (!run) {
     const waited = minutes(test.createdAt);
     if (waited <= DISPATCH_GRACE_MINUTES) return [{ type: 'idle', reason: `waiting for queue CI to start for #${n}` }];
-    if (actionsDown) return [hold];
     if (waited > config.ciTimeoutMinutes) {
-      return [{ type: 'pause', reason: `queue CI for #${n} has not started after ${Math.round(waited)} minutes, though GitHub Actions reports no problems. Check that ${config.ciWorkflow} can run on ${config.testBranchPrefix}* branches.` }];
+      return [{ type: 'pause', reason: `queue CI for #${n} has not started after ${Math.round(waited)} minutes. Check GitHub Actions, and that ${config.ciWorkflow} can run on ${config.testBranchPrefix}* branches.` }];
     }
     return [{ type: 'dispatch', pr: n, reason: `queue CI had not started after ${Math.round(waited)} minutes` }];
   }
@@ -182,11 +178,10 @@ function nextStep(pr, test, s) {
   const count = (kind) => history.filter((h) => h === kind).length;
 
   if (history.at(-1) === 'infra') {
-    if (actionsDown) return [hold];
     const infra = count('infra');
     if (infra > (config.infraRetries ?? 3)) {
-      // Not sure whose fault this is (GitHub's status page can lag an incident by
-      // half an hour, and a hung test looks like a lost runner): stop, don't touch the PR.
+      // Not sure whose fault this is (an outage, or a hung test that looks like a
+      // lost runner): stop, don't touch the PR.
       return [{ type: 'pause', reason: `queue CI for #${n} failed ${infra} times for reasons outside the tests (cancelled, timed out, lost runner or a setup step) (${run.url}). #${n} keeps its place. If GitHub Actions is healthy and only #${n} does this, remove its \`queue\` label; then \`/queue resume\`.` }];
     }
     return [{ type: 'rerun', pr: n, runId: run.id, full: true, reason: 'GitHub or the runner failed' }];

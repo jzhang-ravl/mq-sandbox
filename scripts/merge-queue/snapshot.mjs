@@ -1,6 +1,5 @@
 // Reads the queue's state from GitHub into the shape decide() expects.
 import { classifyAttempt } from './decide.mjs';
-import { actionsHealthy } from './status.mjs';
 
 export const testRef = (config, pr) => `${config.testBranchPrefix}${pr}`;
 
@@ -138,8 +137,7 @@ async function testState(gh, config, ref) {
 }
 
 // overrides.paused: set by a /queue pause|resume handled in this same run.
-// health: how to ask whether GitHub Actions is healthy (a stub in tests).
-export async function snapshot(gh, config, now = Date.now(), overrides = {}, health = actionsHealthy) {
+export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
   const main = await mainSha(gh, config);
   const labels = [config.labels.queue, config.labels.hotfix];
   const pulls = await gh.paginate(`/pulls?state=open&base=${encodeURIComponent(config.baseBranch)}&per_page=100`);
@@ -155,9 +153,5 @@ export async function snapshot(gh, config, now = Date.now(), overrides = {}, hea
     if (t) tests[t.pr] = t;
   }
 
-  // Only asked when a queue run is unfinished or failed, which is when it matters.
-  const unsure = Object.values(tests).some((t) => t.run && t.run.conclusion !== 'success');
-  const healthy = unsure ? await health() : null;
-
-  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests, actionsHealthy: healthy };
+  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests };
 }

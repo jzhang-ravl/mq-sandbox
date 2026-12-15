@@ -52,8 +52,12 @@ const SETUP_STEP = /^(set up job|initialize containers|complete job)$|actions\/c
 // failed inside a real step is 'fail'. Cancelled jobs alone are ignored, because
 // a matrix cancels its other shards when one fails for real.
 export function classifyAttempt(conclusion, jobs) {
-  if (['startup_failure', 'cancelled', 'stale'].includes(conclusion)) return 'infra';
+  if (['startup_failure', 'cancelled', 'stale', 'timed_out'].includes(conclusion)) return 'infra';
+  // A job past its timeout could be a hung test or a stuck runner: not certainly the PR's fault.
+  if (jobs.some((j) => j.conclusion === 'timed_out')) return 'infra';
   const failed = jobs.filter((j) => j.conclusion === 'failure');
+  // A failed run with no failed job (only cancelled or timed-out ones) never got to fail a test.
+  if (!failed.length) return 'infra';
   const infra = failed.some((j) => {
     const bad = (j.steps ?? []).filter((st) => st.conclusion === 'failure');
     return bad.length === 0 || bad.every((st) => SETUP_STEP.test(st.name));
@@ -61,7 +65,7 @@ export function classifyAttempt(conclusion, jobs) {
   return infra ? 'infra' : 'fail';
 }
 
-const dequeue = (pr, reason, url) => ({ type: 'dequeue', pr: pr.number, reason, url });
+const dequeue = (pr, reason, url, extra = {}) => ({ type: 'dequeue', pr: pr.number, head: pr.headSha, reason, url, ...extra });
 
 export function decide(s) {
   const { config } = s;
@@ -117,7 +121,8 @@ function blocker(pr, test) {
   // Queue CI runs via workflow_dispatch, which can read repo secrets. Fork code must not.
   if (pr.fromFork) return ['the queue only takes PRs from branches in this repository, not forks.'];
   if (test && test.head !== pr.headSha) {
-    return ['new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'];
+    // testHead: execute re-reads the PR first, in case the PR list was behind.
+    return ['new commits were pushed while the queue was testing this PR. Add the label again when it is ready.', undefined, { testHead: test.head }];
   }
   return null;
 }
@@ -128,7 +133,8 @@ function nextStep(pr, test, s) {
 
   if (!test) {
     // Already up to date with main and green: its own CI tested exactly what will land.
-    if (pr.behindBy === 0) {
+    // Something must actually have run: a check skipped on every required name proves nothing.
+    if (pr.behindBy === 0 && !queueRunVerdict(pr.checks, config.requiredChecks)) {
       return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: pr.headTree, via: 'up to date with main' }];
     }
     // Its own CI tested a merge with today's main: that is what will land.
@@ -170,7 +176,8 @@ function nextStep(pr, test, s) {
     // A green run is not enough: a run can succeed while skipping every job.
     const names = config.queueChecks ?? config.requiredChecks;
     const verdict = queueRunVerdict(test.checks ?? {}, names);
-    if (verdict) return [dequeue(pr, `queue CI passed but ${verdict}, so nothing was proven. Check the CI workflow and dispatch inputs.`, run.url)];
+    // Usually CI configuration or a lagging API, not the PR: stop and let someone look.
+    if (verdict) return [{ type: 'pause', reason: `queue CI for #${n} passed but ${verdict}, so nothing was proven (${run.url}). Check the CI workflow and \`queueChecks\`; #${n} keeps its place.` }];
     return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
   }
 
@@ -182,7 +189,7 @@ function nextStep(pr, test, s) {
     if (infra > (config.infraRetries ?? 3)) {
       // Not sure whose fault this is (an outage, or a hung test that looks like a
       // lost runner): stop, don't touch the PR.
-      return [{ type: 'pause', reason: `queue CI for #${n} failed ${infra} times for reasons outside the tests (cancelled, timed out, lost runner or a setup step) (${run.url}). #${n} keeps its place. If GitHub Actions is healthy and only #${n} does this, remove its \`queue\` label; then \`/queue resume\`.` }];
+      return [{ type: 'pause', reason: `queue CI for #${n} failed ${infra} times for reasons outside the tests (cancelled, timed out, lost runner or a setup step) (${run.url}). #${n} keeps its place. If GitHub Actions is healthy and only #${n} does this, remove its \`queue\` label; then resume.` }];
     }
     return [{ type: 'rerun', pr: n, runId: run.id, full: true, reason: 'GitHub or the runner failed' }];
   }

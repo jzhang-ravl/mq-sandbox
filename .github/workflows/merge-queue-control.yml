@@ -1,0 +1,54 @@
+# Manual control of the merge queue: Actions tab > Merge queue control > Run workflow,
+# or `gh workflow run merge-queue-control.yml -f action=pause -f reason="deploy freeze"`.
+# pause, resume and land-now need maintain access (checked in the script); status needs write.
+name: Merge queue control
+run-name: "Merge queue ${{ inputs.action }} by @${{ github.triggering_actor }}"
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [status, pause, resume, land-now]
+      pr:
+        description: "land-now only: PR number"
+        required: false
+      reason:
+        description: "Why (required for pause and land-now)"
+        required: false
+permissions: {}
+# No shared group: every request runs, none is dropped.
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Limited to main, so the key never reaches a run started from another branch.
+    environment: merge-queue
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/merge-queue.json
+            scripts/merge-queue
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: write
+          permission-checks: read
+      - run: node scripts/merge-queue/control.mjs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_PR: ${{ inputs.pr }}
+          INPUT_REASON: ${{ inputs.reason }}

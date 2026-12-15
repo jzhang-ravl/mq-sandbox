@@ -99,6 +99,8 @@ test('author pushes during a test: removed', () => {
   const a = decide(snap({ prs: [pr(1, { headSha: 'h1-new' })], tests: { 1: testFor(1, { run: run() }) } }));
   assert.equal(a[0].type, 'dequeue');
   assert.match(a[0].reason, /new commits/);
+  assert.equal(a[0].testHead, 'h1', 'executor re-reads the PR before removing');
+  assert.equal(a[0].head, 'h1-new');
 });
 
 test('main moved during the test: test again on new main', () => {
@@ -128,9 +130,10 @@ test('red again after the re-run: removed with the run link', () => {
   assert.match(a.reason, /2 attempts/);
 });
 
-test('cancelled run counts as a failure', () => {
-  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled' }) }) } }));
+test('cancelled run is re-run in full as a GitHub or runner failure', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled', history: ['infra'] }) }) } }));
   assert.equal(a.type, 'rerun');
+  assert.equal(a.full, true);
 });
 
 test('CI that never starts: wait, dispatch again, then pause (never remove the PR)', () => {
@@ -163,8 +166,14 @@ test('half-built test branch is rebuilt, not treated as an author push', () => {
 });
 
 test('neutral and skipped checks count as passing', () => {
+  const checks = { Tests: { status: 'completed', conclusion: 'skipped' }, Lint: { status: 'completed', conclusion: 'success' } };
+  const c = { ...config, requiredChecks: ['Tests', 'Lint'] };
+  assert.equal(decide(snap({ config: c, prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'merge');
+});
+
+test('an up-to-date PR whose required checks were all skipped is tested, not merged', () => {
   const checks = { Tests: { status: 'completed', conclusion: 'skipped' } };
-  assert.equal(decide(snap({ prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'merge');
+  assert.equal(decide(snap({ prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'build');
 });
 
 test('fork PRs are refused, because queue CI could read repo secrets', () => {
@@ -184,7 +193,7 @@ test('a green queue run that skipped every required job does not merge', () => {
   const skipped = { Tests: { status: 'completed', conclusion: 'skipped' } };
   const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }), checks: skipped });
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
-  assert.equal(a.type, 'dequeue');
+  assert.equal(a.type, 'pause', 'CI config, not the PR: the PR keeps its place');
   assert.match(a.reason, /every required check was skipped/);
 });
 
@@ -310,4 +319,36 @@ test('a queued run waits for a runner without a timeout', () => {
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
   assert.equal(a.type, 'idle');
   assert.match(a.reason, /waiting for a runner/);
+});
+
+test('classifyAttempt: timed out runs and jobs are infra (a hung test and a stuck runner look the same)', () => {
+  assert.equal(classifyAttempt('timed_out', []), 'infra');
+  assert.equal(classifyAttempt('failure', [{ conclusion: 'timed_out', steps: [{ name: 'Run tests', conclusion: 'cancelled' }] }]), 'infra');
+});
+
+import { queueStatus } from '../status.mjs';
+
+test('queueStatus: position, waiting reasons and the PR being worked on', () => {
+  const s = snap({
+    prs: [pr(1), pr(2), pr(3, { checks: {} }), pr(4, { checks: { Tests: { status: 'completed', conclusion: 'failure' } } })],
+    tests: { 1: testFor(1, { run: run() }) },
+  });
+  const st = queueStatus(s, decide(s));
+  assert.deepEqual([st[1].status, st[1].title, st[1].url], ['in_progress', 'Testing with the latest main', 'run']);
+  assert.equal(st[2].title, '2nd of 4 in line');
+  assert.equal(st[3].title, "Waiting for this PR's checks (3rd of 4 in line)");
+  assert.equal(st[4].title, "Waiting: this PR's checks are failing (4th of 4 in line)");
+});
+
+test('queueStatus: paused, and PRs being removed get no queued status', () => {
+  let s = snap({ paused: true, prs: [pr(1)] });
+  assert.equal(queueStatus(s, decide(s))[1].title, 'Queue paused (1st of 1 in line)');
+  s = snap({ prs: [pr(1, { fromFork: true }), pr(2)] });
+  const st = queueStatus(s, decide(s));
+  assert.equal(st[1], undefined);
+  assert.equal(st[2].title, 'Testing with the latest main');
+});
+
+test('classifyAttempt: a failed run with no failed job (only cancelled) is infra', () => {
+  assert.equal(classifyAttempt('failure', [{ conclusion: 'cancelled', steps: [] }, { conclusion: 'success', steps: [] }]), 'infra');
 });

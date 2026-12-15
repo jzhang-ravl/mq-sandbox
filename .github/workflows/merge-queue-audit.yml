@@ -25,6 +25,10 @@ jobs:
         with:
           client-id: ${{ vars.MERGE_QUEUE_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_QUEUE_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: write
       - run: node scripts/merge-queue/audit.mjs
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

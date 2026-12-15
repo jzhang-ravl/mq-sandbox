@@ -17,10 +17,17 @@ export async function isPaused(gh, config) {
 }
 
 export const queueChecksOf = (config) => config.queueChecks ?? config.requiredChecks;
+export const STATUS_CHECK = 'Merge queue';
+
+// The queue's own status check on a PR head (made by the App), if any.
+export function ownCheck(runs, config) {
+  const mine = runs.filter((r) => r.name === STATUS_CHECK && r.app?.slug === config.appSlug).sort((a, b) => b.id - a.id)[0];
+  return mine ? { id: mine.id, status: mine.status, conclusion: mine.conclusion, title: mine.output?.title ?? null, summary: mine.output?.summary ?? null } : null;
+}
 
 // Latest check run per name, matched exactly (so "Tests" never matches "Tests Shard 1").
-async function latestChecks(gh, sha, names) {
-  const runs = await gh.paginate(`/commits/${sha}/check-runs?per_page=100`, 'check_runs');
+async function latestChecks(gh, sha, names, runs) {
+  runs ??= await gh.paginate(`/commits/${sha}/check-runs?per_page=100`, 'check_runs');
   const checks = {};
   for (const name of names) {
     const latest = runs.filter((r) => r.name === name).sort((a, b) => b.id - a.id)[0];
@@ -34,7 +41,8 @@ async function prState(gh, config, p, main) {
   const events = await gh.paginate(`/issues/${p.number}/events?per_page=100`);
   const labelled = events.filter((e) => e.event === 'labeled' && labels.includes(e.label?.name));
 
-  const checks = await latestChecks(gh, p.head.sha, config.requiredChecks);
+  const runs = await gh.paginate(`/commits/${p.head.sha}/check-runs?per_page=100`, 'check_runs');
+  const checks = await latestChecks(gh, p.head.sha, config.requiredChecks, runs);
 
   const compare = await gh.get(`/compare/${main}...${p.head.sha}`);
   const head = await gh.get(`/git/commits/${p.head.sha}`);
@@ -52,6 +60,7 @@ async function prState(gh, config, p, main) {
     behindBy: compare.behind_by,
     checks,
     prCi,
+    statusCheck: ownCheck(runs, config),
   };
 }
 
@@ -97,14 +106,24 @@ async function runHistory(gh, r) {
   return history;
 }
 
+export function testMessage(config, pr, base, head) {
+  return `mq: test #${pr} on ${config.baseBranch}\n\nbase ${base}\nhead ${head}`;
+}
+
+function isTestCommit(commit, pr, config) {
+  if (commit.parents.length !== 2) return false;
+  return commit.message.trimEnd() === testMessage(config, pr, commit.parents[0].sha, commit.parents[1].sha);
+}
+
 async function testState(gh, config, ref) {
   const prefix = `refs/heads/${config.testBranchPrefix}`;
   const pr = Number(ref.ref.slice(prefix.length));
   if (!Number.isInteger(pr) || pr <= 0) return null;
 
   const commit = await gh.get(`/git/commits/${ref.object.sha}`);
-  // A queue test commit is a merge of [main, PR head]. Anything else is a half-built branch.
-  if (commit.parents.length !== 2) return { pr, incomplete: true };
+  // A queue test commit is the queue's own merge of [main, PR head], and says so in its
+  // message. Anything else (a half-built or hand-pushed branch) is rebuilt.
+  if (!isTestCommit(commit, pr, config)) return { pr, incomplete: true };
 
   const branch = encodeURIComponent(testRef(config, pr));
   const { workflow_runs: runs } = await gh.get(
@@ -136,7 +155,7 @@ async function testState(gh, config, ref) {
   };
 }
 
-// overrides.paused: set by a /queue pause|resume handled in this same run.
+// overrides.paused: set when this same run has just paused the queue.
 export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
   const main = await mainSha(gh, config);
   const labels = [config.labels.queue, config.labels.hotfix];

@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v7
       # .ci/outcome: pass (default), fail, or flaky (queue runs fail on the
       # first attempt only). .ci/sleep: seconds to wait, to simulate slow CI.
+      # .ci/forbid: paths that must not exist, to simulate two PRs that each
+      # pass alone but break when combined.
       - run: |
           outcome=$(cat .ci/outcome 2>/dev/null || echo pass)
           secs=$(cat .ci/sleep 2>/dev/null || echo 0)
@@ -19,5 +21,10 @@ jobs:
           sleep "$secs"
           if [ "$outcome" = flaky ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
             echo "flaky: failing the first attempt"; exit 1
+          fi
+          if [ -f .ci/forbid ]; then
+            while read -r f; do
+              if [ -n "$f" ] && [ -e "$f" ]; then echo "incompatible: $f exists"; exit 1; fi
+            done < .ci/forbid
           fi
           [ "$outcome" = pass ] || [ "$outcome" = flaky ]

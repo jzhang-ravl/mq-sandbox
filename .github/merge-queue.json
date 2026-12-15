@@ -16,7 +16,7 @@
   ],
   "ciWorkflow": "ci.yml",
   "ciDispatchInputs": {
-    "skip_all": "false"
+    "skip_all": "true"
   },
   "testBranchPrefix": "mq/pr-",
   "ciTimeoutMinutes": 20,

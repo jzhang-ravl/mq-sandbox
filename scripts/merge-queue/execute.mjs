@@ -49,7 +49,7 @@ const REFUSED_SINCE = /^Refused since (\d{4}-\d\d-\d\dT[\d:.]+Z)/;
 export async function pause(gh, config, by, reason) {
   return gh.req('POST', '/issues', {
     title: 'Merge queue paused',
-    body: `Paused by ${by}: ${reason}\n\nResume once it is safe: run **Merge queue control** with \`resume\` (Actions tab), or close this issue.`,
+    body: `Paused by ${by}: ${reason}\n\nResume once it is safe: run **Merge queue control** with \`resume\` (Actions tab). Closing this issue by hand doesn't resume the queue.`,
     labels: [config.labels.paused],
   });
 }

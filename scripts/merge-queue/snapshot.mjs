@@ -37,6 +37,7 @@ async function prState(gh, config, p, main) {
 
   const compare = await gh.get(`/compare/${main}...${p.head.sha}`);
   const head = await gh.get(`/git/commits/${p.head.sha}`);
+  const prCi = compare.behind_by > 0 && config.trustPrCi !== false ? await prCiState(gh, config, p.head.sha) : null;
 
   return {
     number: p.number,
@@ -49,7 +50,34 @@ async function prState(gh, config, p, main) {
     headTree: head.tree.sha,
     behindBy: compare.behind_by,
     checks,
+    prCi,
   };
+}
+
+// What the PR's own latest CI run tested. On pull_request, CI checks out a merge
+// of [main at the time, PR head]; ci.yml puts that commit's sha in the run title.
+export async function prCiState(gh, config, headSha) {
+  const { workflow_runs: runs = [] } = await gh.get(
+    `/actions/workflows/${config.ciWorkflow}/runs?event=pull_request&head_sha=${headSha}&per_page=5`,
+  );
+  const r = runs[0];
+  if (r?.status !== 'completed' || r.conclusion !== 'success') return null;
+  const sha = /\(merge ([0-9a-f]{40})\)$/.exec(r.display_title ?? '')?.[1];
+  if (!sha) return null;
+
+  let commit;
+  try {
+    commit = await gh.get(`/git/commits/${sha}`);
+  } catch (e) {
+    if (e.status === 404 || e.status === 422) return null;
+    throw e;
+  }
+  if (commit.parents.length !== 2 || commit.parents[1].sha !== headSha) return null;
+
+  const jobs = await gh.paginate(`/actions/runs/${r.id}/jobs?per_page=100`, 'jobs');
+  const checks = {};
+  for (const j of jobs) checks[j.name] = { status: j.status, conclusion: j.conclusion, url: j.html_url };
+  return { runId: r.id, url: r.html_url, base: commit.parents[0].sha, tree: commit.tree.sha, checks };
 }
 
 async function testState(gh, config, ref) {

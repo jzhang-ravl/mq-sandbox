@@ -5,7 +5,8 @@
 // Snapshot shape:
 //   config, now (ms), paused (bool), mainSha
 //   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
-//             checks: { <name>: { status, conclusion, url } } }]
+//             checks: { <name>: { status, conclusion, url } },
+//             prCi: { runId, url, base, tree, checks } | null }]   (what the PR's own CI tested)
 //   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete, checks,
 //                    run: { id, status, conclusion, attempt, url, createdAt, startedAt } | null } }
 
@@ -101,6 +102,11 @@ function nextStep(pr, test, s) {
     // Already up to date with main and green: its own CI tested exactly what will land.
     if (pr.behindBy === 0) {
       return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: pr.headTree, via: 'up to date with main' }];
+    }
+    // Its own CI tested a merge with today's main: that is what will land.
+    const ci = pr.prCi;
+    if (ci && ci.base === mainSha && !queueRunVerdict(ci.checks, config.queueChecks ?? config.requiredChecks)) {
+      return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: ci.tree, via: 'PR CI already ran on current main' }];
     }
     return [{ type: 'build', pr: n, head: pr.headSha, base: mainSha, reason: 'test on current main' }];
   }

@@ -6,7 +6,7 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
 
 - Add the `queue` label (or comment `/queue`) to a PR. The queue takes one PR at a time, oldest label first; `queue:hotfix` goes to the front but is still tested.
 - A PR is eligible when it is open, not a draft, from a branch in this repo, and its required checks (`requiredChecks` in `.github/merge-queue.json`) are green.
-- If the PR is already up to date with main, it merges straight away. Otherwise the queue builds `mq/<pr>` (main plus the PR, made through the API, so the author's branch is untouched) and runs CI on it.
+- If the PR is already up to date with main, or its own latest CI run tested a merge with the current main (CI's `run-name` records that merge commit), it merges straight away. Otherwise the queue builds `mq/<pr>` (main plus the PR, made through the API, so the author's branch is untouched) and runs CI on it.
 - Green: squash-merge as the App, pinned to the tested head, then check that the landed tree matches the tested tree (if not, the queue pauses itself).
 - Red: re-run failed jobs once, then remove the label with a comment and the run link. A conflict, new commits pushed during the test, or a CI timeout also removes the label.
 - If main moves during a test, the PR is tested again.
@@ -28,6 +28,7 @@ Any push to main that did not come through the queue App opens a `queue-bypass` 
 - `.github/merge-queue.json`: settings, always read from main. `mode` is `off`, `dry-run` or `on`.
   - `requiredChecks`: check names that must pass on the PR head (matched exactly; `skipped` counts as passing).
   - `queueChecks`: check names that must pass on the queue's test run. A green run where every one of them was skipped does not count.
+  - `trustPrCi`: set to `false` to always run queue CI, even when the PR's own CI already ran on the current main. Default `true`.
   - `ciDispatchInputs`: inputs sent when dispatching CI on a test branch, so optional modes can't switch tests off.
   - `testBranchPrefix`: test branches are `<prefix><pr>`, e.g. `mq/pr-12`, so they don't look like `<type>/<issue>` branch names.
 - `.github/workflows/merge-queue.yml`: runs the queue on CI completion, PR events (via `merge-queue-trigger.yml`), `/queue` comments and every 10 minutes. It does not use `pull_request_target`.

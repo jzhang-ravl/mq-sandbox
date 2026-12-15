@@ -282,7 +282,7 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
   assert.equal(s.prs.length, 1);
   assert.deepEqual(s.prs[0], {
     number: 4, title: 'Four', draft: false, fromFork: false, labels: ['queue'], queuedAt: '2026-12-03T00:00:00Z',
-    headSha: 'h4', headTree: 'ht4', behindBy: 2, checks: { Tests: { status: 'completed', conclusion: 'success', url: 'new' } },
+    headSha: 'h4', headTree: 'ht4', behindBy: 2, checks: { Tests: { status: 'completed', conclusion: 'success', url: 'new' } }, prCi: null,
   });
   assert.deepEqual(Object.keys(s.tests), ['4']);
   assert.equal(s.tests[4].base, 'main1');
@@ -308,4 +308,33 @@ test('isPaused ignores a pause issue the list still shows but that is already cl
 test('/queue pause reports the new state for the same run', async () => {
   const gh = fakeGitHub(role('admin'));
   assert.deepEqual(await handleComment(gh, config, commentEvent('/queue pause drill'), noop), { paused: true });
+});
+
+test('prCiState reads the tested merge commit from the PR run title', async () => {
+  const { prCiState } = await import('../snapshot.mjs');
+  const merge = 'a'.repeat(40);
+  const routes = {
+    'GET /actions/workflows/ci.yml/runs?event=pull_request&head_sha=h4&per_page=5': { workflow_runs: [
+      { id: 5, status: 'completed', conclusion: 'success', html_url: 'r5', display_title: `Fix (merge ${'b'.repeat(40)}) (merge ${merge})` },
+    ] },
+    [`GET /git/commits/${merge}`]: { tree: { sha: 'mt' }, parents: [{ sha: 'main1' }, { sha: 'h4' }] },
+    'GET /actions/runs/5/jobs?per_page=100': [{ name: 'Tests', status: 'completed', conclusion: 'success', html_url: 'j' }],
+  };
+  const ci = await prCiState(fakeGitHub(routes), config, 'h4');
+  assert.deepEqual(ci, { runId: 5, url: 'r5', base: 'main1', tree: 'mt',
+    checks: { Tests: { status: 'completed', conclusion: 'success', url: 'j' } } });
+
+  // A merge commit that is not [main, this head] does not count.
+  const other = { ...routes, [`GET /git/commits/${merge}`]: { tree: { sha: 'mt' }, parents: [{ sha: 'main1' }, { sha: 'h9' }] } };
+  assert.equal(await prCiState(fakeGitHub(other), config, 'h4'), null);
+  // Merge commit gone: no shortcut.
+  assert.equal(await prCiState(fakeGitHub({ ...routes, [`GET /git/commits/${merge}`]: fail(404) }), config, 'h4'), null);
+  // Latest run failed or still running: no shortcut.
+  const red = { ...routes, 'GET /actions/workflows/ci.yml/runs?event=pull_request&head_sha=h4&per_page=5': { workflow_runs: [
+    { id: 6, status: 'completed', conclusion: 'failure', display_title: `Fix (merge ${merge})` }] } };
+  assert.equal(await prCiState(fakeGitHub(red), config, 'h4'), null);
+  // Title without a merge sha (e.g. CI without run-name): no shortcut.
+  const plain = { ...routes, 'GET /actions/workflows/ci.yml/runs?event=pull_request&head_sha=h4&per_page=5': { workflow_runs: [
+    { id: 5, status: 'completed', conclusion: 'success', display_title: 'Fix' }] } };
+  assert.equal(await prCiState(fakeGitHub(plain), config, 'h4'), null);
 });

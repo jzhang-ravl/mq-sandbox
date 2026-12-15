@@ -10,13 +10,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # .ci/outcome: pass (default), fail, or flaky (queue runs fail on the
-      # first attempt only). .ci/sleep: seconds to wait, to simulate slow CI.
-      # .ci/forbid: paths that must not exist, to simulate two PRs that each
-      # pass alone but break when combined.
+        with:
+          fetch-depth: 2
+      # Stub CI controls, applied only when the change under test adds them
+      # (files changed between HEAD^1 and HEAD, which is main + this PR both
+      # for PR runs and for queue runs on mq/<pr>):
+      #   .ci/changes/<name>.outcome  pass | fail | flaky (queue runs fail on attempt 1)
+      #   .ci/changes/<name>.sleep    seconds to wait, to simulate slow CI
+      # .ci/forbid (persistent): paths that must not exist, to simulate two PRs
+      # that each pass alone but break when combined.
       - run: |
-          outcome=$(cat .ci/outcome 2>/dev/null || echo pass)
-          secs=$(cat .ci/sleep 2>/dev/null || echo 0)
+          outcome=pass; secs=0
+          base=$(git rev-parse HEAD^1 2>/dev/null || true)
+          if [ -n "$base" ]; then
+            for f in $(git diff --name-only --diff-filter=AM "$base" HEAD -- .ci/changes/); do
+              case "$f" in
+                *.outcome) outcome=$(cat "$f") ;;
+                *.sleep) secs=$(cat "$f") ;;
+              esac
+            done
+          fi
           echo "outcome: $outcome, sleep: ${secs}s, event: $GITHUB_EVENT_NAME, attempt: $GITHUB_RUN_ATTEMPT"
           sleep "$secs"
           if [ "$outcome" = flaky ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then

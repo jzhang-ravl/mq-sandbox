@@ -48,32 +48,37 @@ export function decide(s) {
     return t && !t.incomplete ? t : undefined;
   };
 
-  // A PR whose queue CI is running keeps its turn, even if a hotfix arrives.
-  const inFlight = queue.find((p) => testOf(p)?.run?.status && testOf(p).run.status !== 'completed');
+  // Remove PRs that cannot land, wherever they are in line.
+  const live = [];
+  for (const pr of queue) {
+    const reason = blocker(pr, testOf(pr), config);
+    if (reason) actions.push(dequeue(pr, ...reason));
+    else live.push(pr);
+  }
 
-  for (const pr of inFlight ? [inFlight] : queue) {
-    const test = testOf(pr);
-    if (pr.fromFork) {
-      // Queue CI runs via workflow_dispatch, which can read repo secrets. Fork code must not.
-      actions.push(dequeue(pr, 'the queue only takes PRs from branches in this repository, not forks.'));
-      continue;
-    }
-    if (test && test.head !== pr.headSha) {
-      actions.push(dequeue(pr, 'new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'));
-      continue;
-    }
-    const checks = checkState(pr, config.requiredChecks);
-    if (checks.state === 'fail') {
-      actions.push(dequeue(pr, `the required check "${checks.name}" failed on this PR.`, checks.url));
-      continue;
-    }
-    if (checks.state === 'pending') continue;
-    actions.push(...nextStep(pr, test, s));
+  // A PR whose queue CI is running keeps its turn, even if a hotfix arrives.
+  const inFlight = live.find((p) => testOf(p)?.run?.status && testOf(p).run.status !== 'completed');
+
+  for (const pr of inFlight ? [inFlight] : live) {
+    if (checkState(pr, config.requiredChecks).state === 'pending') continue;
+    actions.push(...nextStep(pr, testOf(pr), s));
     return actions;
   }
 
   actions.push({ type: 'idle', reason: queue.length ? 'waiting for PR checks' : 'queue empty' });
   return actions;
+}
+
+// Returns [reason, url] when a queued PR cannot land as it stands.
+function blocker(pr, test, config) {
+  // Queue CI runs via workflow_dispatch, which can read repo secrets. Fork code must not.
+  if (pr.fromFork) return ['the queue only takes PRs from branches in this repository, not forks.'];
+  if (test && test.head !== pr.headSha) {
+    return ['new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'];
+  }
+  const checks = checkState(pr, config.requiredChecks);
+  if (checks.state === 'fail') return [`the required check "${checks.name}" failed on this PR.`, checks.url];
+  return null;
 }
 
 function nextStep(pr, test, s) {

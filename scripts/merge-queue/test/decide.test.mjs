@@ -161,3 +161,10 @@ test('fork PRs are refused, because queue CI could read repo secrets', () => {
   assert.deepEqual(types(a), ['dequeue', 'build']);
   assert.match(a[0].reason, /forks/);
 });
+
+test('a PR with failing checks further back in line is removed straight away', () => {
+  const failing = { Tests: { status: 'completed', conclusion: 'failure', url: 'f' } };
+  const s = snap({ prs: [pr(1), pr(2, { checks: failing })], tests: { 1: testFor(1, { run: run() }) } });
+  assert.deepEqual(types(decide(s)), ['dequeue', 'idle']);
+  assert.equal(decide(s)[0].pr, 2);
+});

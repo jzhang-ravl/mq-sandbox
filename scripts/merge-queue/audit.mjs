@@ -8,6 +8,7 @@ import { github } from './github.mjs';
 import { isPaused, mainSha } from './snapshot.mjs';
 import { pause } from './execute.mjs';
 import { classifyAttempt } from './decide.mjs';
+import { loadConfig } from './config.mjs';
 
 export function bypassReason(message) {
   return message.match(/^Bypass-reason:\s*(.+)$/im)?.[1].trim() ?? null;
@@ -17,6 +18,11 @@ export function bypassReason(message) {
 // warning on the audit run), not as issues: an issue means someone must act.
 // The CI run started here is what matters; if it fails, checkMainRun pauses the queue.
 export async function audit(gh, config, event, actor, log = console.log) {
+  // Until the queue is the way in, merging by hand is normal, not a bypass.
+  if (config.mode !== 'on') {
+    log(`mode is ${config.mode}: pushes to ${config.baseBranch} are not recorded`);
+    return [];
+  }
   // The push event names who pushed; queue merges are pushed by the App's bot user.
   // (The commit-to-PR endpoint omits merged_by, so it cannot be used for this.)
   const bot = `${config.appSlug}[bot]`;
@@ -92,7 +98,7 @@ export async function checkMainRun(gh, config, run, log = console.log) {
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env;
-  const config = JSON.parse(readFileSync('.github/merge-queue.json', 'utf8'));
+  const config = loadConfig();
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
   const gh = github({ token: env.GH_TOKEN, repo: env.GITHUB_REPOSITORY, api: env.GITHUB_API_URL });
   const lines = [];

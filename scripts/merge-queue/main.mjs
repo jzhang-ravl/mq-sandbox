@@ -4,12 +4,13 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { github } from './github.mjs';
 import { snapshot } from './snapshot.mjs';
 import { decide } from './decide.mjs';
+import { loadConfig } from './config.mjs';
 import { execute } from './execute.mjs';
 import { handleComment } from './commands.mjs';
 import { checkMainRun } from './audit.mjs';
 
 const env = process.env;
-const config = JSON.parse(readFileSync('.github/merge-queue.json', 'utf8'));
+const config = loadConfig();
 const gh = github({ token: env.GH_TOKEN, repo: env.GITHUB_REPOSITORY, api: env.GITHUB_API_URL });
 const event = env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8')) : {};
 

@@ -4,7 +4,8 @@
 //
 // Snapshot shape:
 //   config, now (ms), paused (bool), mainSha
-//   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
+//   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy, aheadBy,
+//             mergeable (shadow mode only: true, false or null while GitHub works it out),
 //             checks: { <name>: { status, conclusion, url } },
 //             prCi: { runId, url, base, tree, checks } | null }]   (what the PR's own CI tested)
 //   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete, checks,
@@ -63,9 +64,14 @@ export function classifyAttempt(conclusion, jobs) {
 
 const dequeue = (pr, reason, url) => ({ type: 'dequeue', pr: pr.number, reason, url });
 
+// Shadow mode records what the queue would do instead of merging, removing or pausing.
+const FINAL = ['merge', 'dequeue', 'pause'];
+const would = (a, pr) => ({ type: 'shadow', pr: a.pr ?? pr, would: a.type, reason: a.reason ?? a.via });
+
 export function decide(s) {
   const { config } = s;
   if (config.mode === 'off') return [{ type: 'idle', reason: 'mode is off' }];
+  const shadow = config.mode === 'shadow';
 
   const queue = queueOrder(s.prs, config);
   const queued = new Set(queue.map((p) => p.number));
@@ -84,8 +90,8 @@ export function decide(s) {
   // certainly the PR's: anything that could be GitHub's fault waits or pauses instead.
   const live = [];
   for (const pr of queue) {
-    const reason = blocker(pr, testOf(pr));
-    if (reason) actions.push(dequeue(pr, ...reason));
+    const reason = blocker(pr, testOf(pr)) ?? (shadow ? shadowBlocker(pr, config) : null);
+    if (reason) actions.push(shadow ? would(dequeue(pr, ...reason)) : dequeue(pr, ...reason));
     else live.push(pr);
   }
 
@@ -97,17 +103,41 @@ export function decide(s) {
     if (state(p) === 'fail' && testOf(p)) actions.push({ type: 'cleanup', pr: p.number });
   }
 
+  // Shadow mode tests each PR once against the main it was built on, and never
+  // retests because main moved (people still merge by hand). A finished test is
+  // recorded as what the queue would have done, and the queue moves on.
+  const at = (t) => (shadow && t ? { ...s, mainSha: t.base } : s);
+  let todo = ready;
+  if (shadow) {
+    todo = [];
+    for (const pr of ready) {
+      const t = testOf(pr);
+      const [step] = t ? nextStep(pr, t, at(t)) : [];
+      if (step && FINAL.includes(step.type)) actions.push(would(step, pr.number));
+      else todo.push(pr);
+    }
+  }
+
   // Once the queue starts testing a PR, it finishes that PR (merge, re-test or
   // remove) before starting another, even if a hotfix arrives meanwhile.
-  const inFlight = ready.find((p) => testOf(p));
+  const inFlight = todo.find((p) => testOf(p));
 
-  for (const pr of inFlight ? [inFlight] : ready) {
+  for (const pr of inFlight ? [inFlight] : todo) {
     if (state(pr) === 'pending') continue;
-    actions.push(...nextStep(pr, testOf(pr), s));
+    const steps = nextStep(pr, testOf(pr), at(testOf(pr)));
+    // Shadow mode always runs a queue test, even where the real queue would merge
+    // straight away: proving queue CI works on test branches is the point of it.
+    if (shadow && steps[0].type === 'merge') {
+      steps[0] = { type: 'build', pr: pr.number, head: pr.headSha, base: s.mainSha, reason: `shadow test; the queue would merge now (${steps[0].via})` };
+    }
+    actions.push(...steps);
     return actions;
   }
 
-  const reason = !queue.length ? 'queue empty' : ready.length ? 'waiting for PR checks' : 'every queued PR has failing checks';
+  const reason = !queue.length ? 'queue empty'
+    : todo.length ? 'waiting for PR checks'
+    : shadow && ready.length ? 'every queued PR has a shadow result'
+    : 'every queued PR has failing checks';
   actions.push({ type: 'idle', reason });
   return actions;
 }
@@ -119,6 +149,14 @@ function blocker(pr, test) {
   if (test && test.head !== pr.headSha) {
     return ['new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'];
   }
+  return null;
+}
+
+// Shadow mode can't remove a PR, so it skips ones a build would fail on, instead
+// of trying them again on every run.
+function shadowBlocker(pr, config) {
+  if (pr.aheadBy === 0) return [`its changes are already on ${config.baseBranch}.`];
+  if (pr.mergeable === false) return [`it conflicts with ${config.baseBranch}.`];
   return null;
 }
 

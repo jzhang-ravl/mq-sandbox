@@ -68,10 +68,20 @@ async function build(gh, config, a, log) {
     });
   } catch (e) {
     if (e.status !== 409) throw e;
+    if (config.mode === 'shadow') {
+      await deleteTestBranch(gh, config, a.pr);
+      log(`shadow: #${a.pr} would be removed: it conflicts with ${config.baseBranch}`);
+      return false;
+    }
     await dequeue(gh, config, a.pr, `it conflicts with ${config.baseBranch}. Update your branch, then add the label again.`);
     return true;
   }
   if (!merge) {
+    if (config.mode === 'shadow') {
+      await deleteTestBranch(gh, config, a.pr);
+      log(`shadow: #${a.pr} would be removed: its changes are already on ${config.baseBranch}`);
+      return false;
+    }
     await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`);
     return true;
   }
@@ -112,7 +122,15 @@ async function merge(gh, config, a, log) {
 }
 
 export async function execute(gh, config, a, log) {
+  // decide() never asks for these in shadow mode; this is the backstop.
+  if (config.mode === 'shadow' && ['merge', 'dequeue', 'pause'].includes(a.type)) {
+    log(`shadow: blocked a ${a.type}${a.pr ? ` of #${a.pr}` : ''}`);
+    return false;
+  }
   switch (a.type) {
+    case 'shadow':
+      log(`shadow: #${a.pr} would ${a.would}${a.reason ? `: ${a.reason}` : ''}`);
+      return false;
     case 'idle':
       log(`idle: ${a.reason}`);
       return false;

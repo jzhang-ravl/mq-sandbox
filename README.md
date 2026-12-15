@@ -29,11 +29,16 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
 
 Any push to main that did not come through the queue App is recorded as a warning on the audit run and a comment on its PR, and gets a CI run on main (`merge-queue-audit.yml`). Add a `Bypass-reason:` trailer to break-glass commits. No issue is opened unless something needs doing: if CI on main fails twice after a bypass or `land-now`, the queue pauses itself with a `queue:paused` issue, because every queue test would fail until main is fixed.
 
-The queue also pauses itself if a merged tree differs from the tested tree, or if queue CI never starts although GitHub Actions reports no problems.
+The queue also pauses itself if a merged tree differs from the tested tree, if queue CI never starts, or if a test keeps failing for reasons outside the tests (runner lost, cancelled, a setup step). It never removes a PR for those.
 
 ## Files
 
-- `.github/merge-queue.json`: settings, always read from main. `mode` is `off`, `dry-run` or `on`.
+- `.github/merge-queue.json`: settings, always read from main.
+  - `mode`: one of these (anything else fails the run):
+    - `off`: does nothing.
+    - `dry-run`: logs what it would do. Builds nothing, runs no CI.
+    - `shadow`: for rollout, while people still merge by hand. Builds and tests each queued PR once on an `mq/pr-*` branch, like the real queue, but never merges, removes a label, comments or pauses. It logs what it would have done (`shadow: #12 would merge`) and moves on to the next PR. A test runs to the end even if main moves meanwhile, and a PR whose head changes after its test isn't retested. Costs one extra CI run per queued PR.
+    - `on`: the real queue. The bypass audit and the red-main pause only run in this mode, since merging by hand is normal before then.
   - `requiredChecks`: check names that must pass on the PR head (matched exactly; `skipped` counts as passing).
   - `queueChecks`: check names that must pass on the queue's test run. A green run where every one of them was skipped does not count.
   - `trustPrCi`: set to `false` to always run queue CI, even when the PR's own CI already ran on the current main. Default `true`.

@@ -39,6 +39,8 @@ async function prState(gh, config, p, main) {
   const compare = await gh.get(`/compare/${main}...${p.head.sha}`);
   const head = await gh.get(`/git/commits/${p.head.sha}`);
   const prCi = compare.behind_by > 0 && config.trustPrCi !== false ? await prCiState(gh, config, p.head.sha) : null;
+  // Shadow mode can't remove a conflicting PR, so it needs to know up front (null while GitHub works it out).
+  const mergeable = config.mode === 'shadow' ? (await gh.get(`/pulls/${p.number}`)).mergeable : undefined;
 
   return {
     number: p.number,
@@ -50,6 +52,8 @@ async function prState(gh, config, p, main) {
     headSha: p.head.sha,
     headTree: head.tree.sha,
     behindBy: compare.behind_by,
+    aheadBy: compare.ahead_by,
+    mergeable,
     checks,
     prCi,
   };

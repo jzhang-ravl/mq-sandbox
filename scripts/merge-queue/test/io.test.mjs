@@ -264,7 +264,7 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
       { id: 3, name: 'Tests Shard 1', status: 'completed', conclusion: 'failure', html_url: 'shard' },
     ],
     'GET /commits/m4/check-runs?per_page=100': [{ id: 9, name: 'Tests', status: 'completed', conclusion: 'success', html_url: 'q' }],
-    'GET /compare/main1...h4': { behind_by: 2 },
+    'GET /compare/main1...h4': { behind_by: 2, ahead_by: 1 },
     'GET /git/commits/h4': { tree: { sha: 'ht4' } },
     'GET /git/matching-refs/heads/mq/': [
       { ref: 'refs/heads/mq/4', object: { sha: 'm4' } },
@@ -283,7 +283,7 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
   assert.equal(s.prs.length, 1);
   assert.deepEqual(s.prs[0], {
     number: 4, title: 'Four', draft: false, fromFork: false, labels: ['queue'], queuedAt: '2026-12-03T00:00:00Z',
-    headSha: 'h4', headTree: 'ht4', behindBy: 2, checks: { Tests: { status: 'completed', conclusion: 'success', url: 'new' } }, prCi: null,
+    headSha: 'h4', headTree: 'ht4', behindBy: 2, aheadBy: 1, mergeable: undefined, checks: { Tests: { status: 'completed', conclusion: 'success', url: 'new' } }, prCi: null,
   });
   assert.deepEqual(Object.keys(s.tests), ['4']);
   assert.equal(s.tests[4].base, 'main1');
@@ -452,4 +452,71 @@ test('checkMainRun: a GitHub or runner failure on main is re-run, never paused f
   const spent = fakeGitHub({ ...routes, 'GET /actions/runs/31/attempts/9/jobs?per_page=100': lost });
   assert.equal(await checkMainRun(spent, config, mainRun({ run_attempt: 9 }), noop), null);
   assert.ok(!has(spent, 'POST', '/issues'));
+});
+
+test('audit: outside mode on, merging by hand is normal: no comment, no CI', async () => {
+  for (const mode of ['off', 'dry-run', 'shadow']) {
+    const gh = fakeGitHub();
+    const event = { after: 'a', pusher: { name: 'dev' }, commits: [{ id: 'a', message: 'm' }] };
+    assert.deepEqual(await audit(gh, { ...config, mode }, event, 'dev', noop), []);
+    assert.equal(gh.calls.length, 0, mode);
+  }
+});
+
+const shadow = { ...config, mode: 'shadow' };
+
+test('shadow: never merges, removes or pauses, even if asked', async () => {
+  const gh = fakeGitHub();
+  const logs = [];
+  for (const a of [
+    { type: 'merge', pr: 1, base: 'main1', head: 'h1' },
+    { type: 'dequeue', pr: 1, reason: 'x' },
+    { type: 'pause', reason: 'x' },
+  ]) assert.equal(await execute(gh, shadow, a, (l) => logs.push(l)), false);
+  assert.equal(gh.calls.length, 0);
+  assert.equal(logs.length, 3);
+});
+
+test('shadow: a conflict deletes the test branch and leaves the PR alone', async () => {
+  const gh = fakeGitHub({ 'POST /merges': fail(409, 'Merge conflict') });
+  await execute(gh, shadow, { type: 'build', pr: 3, head: 'h3', base: 'main1', reason: 'r' }, noop);
+  assert.ok(has(gh, 'DELETE', '/git/refs/heads/mq/3'));
+  assert.ok(!gh.calls.some((c) => c.path.startsWith('/issues/')), 'no comment, no label change');
+  assert.ok(!has(gh, 'POST', '/actions/workflows/ci.yml/dispatches'));
+});
+
+test('shadow: build, dispatch and re-run still happen', async () => {
+  const gh = fakeGitHub({ 'POST /merges': { sha: 'm3' } });
+  await execute(gh, shadow, { type: 'build', pr: 3, head: 'h3', base: 'main1', reason: 'r' }, noop);
+  await execute(gh, shadow, { type: 'rerun', pr: 3, runId: 5, reason: 'r' }, noop);
+  assert.ok(has(gh, 'POST', '/actions/workflows/ci.yml/dispatches'));
+  assert.ok(has(gh, 'POST', '/actions/runs/5/rerun-failed-jobs'));
+});
+
+test('shadow: snapshot asks GitHub whether each queued PR merges cleanly', async () => {
+  const { snapshot } = await import('../snapshot.mjs');
+  const repo = { full_name: 'o/r' };
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'GET /pulls?state=open&base=main&per_page=100': [
+      { number: 4, title: 'Four', draft: false, created_at: 'c', labels: [{ name: 'queue' }], head: { sha: 'h4', repo }, base: { repo } },
+    ],
+    'GET /compare/main1...h4': { behind_by: 0, ahead_by: 1 },
+    'GET /git/commits/h4': { tree: { sha: 'ht4' } },
+    'GET /pulls/4': { mergeable: false },
+  });
+  const s = await snapshot(gh, shadow, 1);
+  assert.equal(s.prs[0].mergeable, false);
+});
+
+test('loadConfig refuses an unknown mode', async () => {
+  const { loadConfig } = await import('../config.mjs');
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'mq-'));
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ mode: 'shadoww' }));
+  writeFileSync(join(dir, 'b.json'), JSON.stringify({ mode: 'shadow' }));
+  assert.throws(() => loadConfig(join(dir, 'a.json')), /mode must be one of/);
+  assert.equal(loadConfig(join(dir, 'b.json')).mode, 'shadow');
 });

@@ -45,7 +45,8 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
           permission-actions: write
-          permission-checks: read
+          # write: land-now closes the PR's Merge queue check.
+          permission-checks: write
       - run: node scripts/merge-queue/control.mjs
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

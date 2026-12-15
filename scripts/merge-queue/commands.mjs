@@ -79,7 +79,8 @@ async function landNow(gh, config, issue, user, rest) {
   if (issue !== args.pr) await comment(gh, issue, `Landed #${args.pr} as ${res.sha}.`);
 }
 
-// Returns true when the queue should reconcile afterwards.
+// Returns { paused } when the command changed the pause state, so the same run
+// can act on it without waiting for GitHub's issue list to catch up.
 export async function handleComment(gh, config, event, log) {
   const c = parseCommand(event.comment?.body);
   if (!c) return false;
@@ -115,7 +116,7 @@ export async function handleComment(gh, config, event, log) {
       }
       await pause(gh, config, `@${user}`, c.rest);
       await comment(gh, issue, 'Merge queue paused.');
-      return false;
+      return { paused: true };
     case 'resume': {
       const open = await gh.get(`/issues?state=open&labels=${encodeURIComponent(config.labels.paused)}`);
       for (const i of open) {
@@ -123,7 +124,7 @@ export async function handleComment(gh, config, event, log) {
         await gh.req('PATCH', `/issues/${i.number}`, { state: 'closed' });
       }
       await comment(gh, issue, open.length ? 'Merge queue resumed.' : 'The queue was not paused.');
-      return true;
+      return { paused: false };
     }
     case 'land-now':
       await landNow(gh, config, issue, user, c.rest);

@@ -393,10 +393,9 @@ test('github client retries GETs on 5xx but never retries writes', async () => {
   assert.equal(n, 1);
 });
 
-test('snapshot classifies failed attempts and asks for Actions health only when a run failed', async () => {
+test('snapshot classifies each failed attempt of a queue run', async () => {
   const { snapshot } = await import('../snapshot.mjs');
   const repo = { full_name: 'o/r' };
-  let asked = 0;
   const gh = fakeGitHub({
     'GET /git/ref/heads/main': { object: { sha: 'main1' } },
     'GET /pulls?state=open&base=main&per_page=100': [{ number: 4, title: 'Four', draft: false, created_at: 'c', labels: [{ name: 'queue' }], head: { sha: 'h4', repo }, base: { repo } }],
@@ -410,10 +409,8 @@ test('snapshot classifies failed attempts and asks for Actions health only when 
     'GET /actions/runs/77/attempts/1/jobs?per_page=100': [],
     'GET /actions/runs/77/attempts/2/jobs?per_page=100': [{ conclusion: 'failure', steps: [{ name: 'Run tests', conclusion: 'failure' }] }],
   });
-  const s = await snapshot(gh, config, 1, {}, async () => { asked++; return false; });
+  const s = await snapshot(gh, config, 1);
   assert.deepEqual(s.tests[4].run.history, ['infra', 'fail']);
-  assert.equal(s.actionsHealthy, false);
-  assert.equal(asked, 1);
 });
 
 test('execute: full re-run, dispatch again, pause', async () => {

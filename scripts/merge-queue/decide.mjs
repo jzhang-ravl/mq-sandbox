@@ -80,37 +80,45 @@ export function decide(s) {
     return t && !t.incomplete ? t : undefined;
   };
 
-  // Remove PRs that cannot land, wherever they are in line.
+  // Remove PRs that cannot land, wherever they are in line. Only for reasons that are
+  // certainly the PR's: anything that could be GitHub's fault waits or pauses instead.
   const live = [];
   for (const pr of queue) {
-    const reason = blocker(pr, testOf(pr), config);
+    const reason = blocker(pr, testOf(pr));
     if (reason) actions.push(dequeue(pr, ...reason));
     else live.push(pr);
   }
 
+  // A PR whose own checks are red (a real failure or an outage) keeps its label and
+  // waits: it is picked up again once its checks pass, like auto-merge.
+  const state = (pr) => checkState(pr, config.requiredChecks).state;
+  const ready = live.filter((p) => state(p) !== 'fail');
+  for (const p of live) {
+    if (state(p) === 'fail' && testOf(p)) actions.push({ type: 'cleanup', pr: p.number });
+  }
+
   // Once the queue starts testing a PR, it finishes that PR (merge, re-test or
   // remove) before starting another, even if a hotfix arrives meanwhile.
-  const inFlight = live.find((p) => testOf(p));
+  const inFlight = ready.find((p) => testOf(p));
 
-  for (const pr of inFlight ? [inFlight] : live) {
-    if (checkState(pr, config.requiredChecks).state === 'pending') continue;
+  for (const pr of inFlight ? [inFlight] : ready) {
+    if (state(pr) === 'pending') continue;
     actions.push(...nextStep(pr, testOf(pr), s));
     return actions;
   }
 
-  actions.push({ type: 'idle', reason: queue.length ? 'waiting for PR checks' : 'queue empty' });
+  const reason = !queue.length ? 'queue empty' : ready.length ? 'waiting for PR checks' : 'every queued PR has failing checks';
+  actions.push({ type: 'idle', reason });
   return actions;
 }
 
 // Returns [reason, url] when a queued PR cannot land as it stands.
-function blocker(pr, test, config) {
+function blocker(pr, test) {
   // Queue CI runs via workflow_dispatch, which can read repo secrets. Fork code must not.
   if (pr.fromFork) return ['the queue only takes PRs from branches in this repository, not forks.'];
   if (test && test.head !== pr.headSha) {
     return ['new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'];
   }
-  const checks = checkState(pr, config.requiredChecks);
-  if (checks.state === 'fail') return [`the required check "${checks.name}" failed on this PR.`, checks.url];
   return null;
 }
 
@@ -157,9 +165,9 @@ function nextStep(pr, test, s) {
     // Queued runs wait for a runner, however long: during an outage that is not the PR's fault.
     if (run.status !== 'in_progress') return [{ type: 'idle', reason: `queue CI for #${n} is waiting for a runner` }];
     if (minutes(run.startedAt ?? run.createdAt) <= config.ciTimeoutMinutes) return [{ type: 'idle', reason: `testing #${n}` }];
-    // Too slow during an outage: cancel and retry once Actions recovers (a cancelled run counts as infra).
-    if (actionsDown) return [{ type: 'cancel', runId: run.id }, hold];
-    return [{ type: 'cancel', runId: run.id }, dequeue(pr, `queue CI took longer than ${config.ciTimeoutMinutes} minutes.`, run.url)];
+    // Too slow: a hung runner looks the same as a hung test, so cancel and let the
+    // cancelled run count as an infra failure (re-run, then pause), never remove the PR.
+    return [{ type: 'cancel', runId: run.id }, { type: 'idle', reason: `queue CI for #${n} passed ${config.ciTimeoutMinutes} minutes, cancelled to re-run` }];
   }
 
   if (run.conclusion === 'success') {
@@ -177,7 +185,9 @@ function nextStep(pr, test, s) {
     if (actionsDown) return [hold];
     const infra = count('infra');
     if (infra > (config.infraRetries ?? 3)) {
-      return [dequeue(pr, `queue CI failed ${infra} times for reasons outside the tests (runner or GitHub errors) while GitHub Actions reported no problems. Add the label again to retry.`, run.url)];
+      // Not sure whose fault this is (GitHub's status page can lag an incident by
+      // half an hour, and a hung test looks like a lost runner): stop, don't touch the PR.
+      return [{ type: 'pause', reason: `queue CI for #${n} failed ${infra} times for reasons outside the tests (cancelled, timed out, lost runner or a setup step) (${run.url}). #${n} keeps its place. If GitHub Actions is healthy and only #${n} does this, remove its \`queue\` label; then \`/queue resume\`.` }];
     }
     return [{ type: 'rerun', pr: n, runId: run.id, full: true, reason: 'GitHub or the runner failed' }];
   }

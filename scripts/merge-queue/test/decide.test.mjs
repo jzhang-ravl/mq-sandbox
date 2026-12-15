@@ -81,11 +81,18 @@ test('only pending PRs means waiting', () => {
   assert.deepEqual(decide(snap({ prs: [pr(1, { checks: {} })] })), [{ type: 'idle', reason: 'waiting for PR checks' }]);
 });
 
-test('PR with a failing required check is removed, then the next one goes', () => {
+test('PR with a failing required check keeps its label and is skipped; the next one goes', () => {
   const failing = { Tests: { status: 'completed', conclusion: 'failure', url: 'fail-url' } };
   const a = decide(snap({ prs: [pr(1, { checks: failing }), pr(2)] }));
-  assert.deepEqual(types(a), ['dequeue', 'build']);
-  assert.equal(a[0].url, 'fail-url');
+  assert.deepEqual(types(a), ['build']);
+  assert.equal(a[0].pr, 2);
+  assert.deepEqual(decide(snap({ prs: [pr(1, { checks: failing })] })), [{ type: 'idle', reason: 'every queued PR has failing checks' }]);
+});
+
+test('a PR under test whose own checks turn red: test branch dropped, PR keeps its label, line moves on', () => {
+  const failing = { Tests: { status: 'completed', conclusion: 'failure', url: 'f' } };
+  const a = decide(snap({ prs: [pr(1, { checks: failing }), pr(2)], tests: { 1: testFor(1, { run: run() }) } }));
+  assert.deepEqual(a.map((x) => [x.type, x.pr]), [['cleanup', 1], ['build', 2]]);
 });
 
 test('author pushes during a test: removed', () => {
@@ -134,9 +141,11 @@ test('CI that never starts: wait, dispatch again, then pause (never remove the P
   assert.equal(at(25, { actionsHealthy: false }).type, 'idle');
 });
 
-test('CI running past the timeout is cancelled and the PR removed', () => {
+test('CI running past the timeout is cancelled, never removed (it is re-run as an infra failure)', () => {
   const t = testFor(1, { run: run({ startedAt: ago(25) }) });
-  assert.deepEqual(types(decide(snap({ prs: [pr(1)], tests: { 1: t } }))), ['cancel', 'dequeue']);
+  assert.deepEqual(types(decide(snap({ prs: [pr(1)], tests: { 1: t } }))), ['cancel', 'idle']);
+  const after = testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled', history: ['infra'] }) });
+  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: after } }))[0].full, true);
 });
 
 test('timeout counts from the latest attempt, so a re-run gets its full time', () => {
@@ -165,11 +174,10 @@ test('fork PRs are refused, because queue CI could read repo secrets', () => {
   assert.match(a[0].reason, /forks/);
 });
 
-test('a PR with failing checks further back in line is removed straight away', () => {
+test('a PR with failing checks further back in line is left alone', () => {
   const failing = { Tests: { status: 'completed', conclusion: 'failure', url: 'f' } };
   const s = snap({ prs: [pr(1), pr(2, { checks: failing })], tests: { 1: testFor(1, { run: run() }) } });
-  assert.deepEqual(types(decide(s)), ['dequeue', 'idle']);
-  assert.equal(decide(s)[0].pr, 2);
+  assert.deepEqual(types(decide(s)), ['idle']);
 });
 
 const done = { status: 'completed', conclusion: 'success' };
@@ -285,11 +293,25 @@ test('infra failure while GitHub reports an Actions incident: hold, keep the PR'
   assert.match(a.reason, /holding #1/);
 });
 
-test('repeated infra failures while Actions is healthy: removed after the budget', () => {
+test('repeated infra failures: the queue pauses after the budget, the PR keeps its place', () => {
   assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra']) } }))[0].type, 'rerun');
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra', 'infra']) } }));
-  assert.equal(a.type, 'dequeue');
-  assert.match(a.reason, /outside the tests/);
+  assert.equal(a.type, 'pause');
+  assert.match(a.reason, /keeps its place/);
+});
+
+test('nothing an outage can cause removes a PR', () => {
+  const cases = [
+    testFor(1, { createdAt: ago(60) }),                                                       // CI never started
+    testFor(1, { run: run({ status: 'queued', createdAt: ago(120) }) }),                      // no runner
+    testFor(1, { run: run({ startedAt: ago(90) }) }),                                         // hung
+    red(['infra', 'infra', 'infra', 'infra', 'infra']),                                       // keeps failing
+  ];
+  for (const t of cases) {
+    for (const actionsHealthy of [true, false, null]) {
+      assert.ok(!types(decide(snap({ actionsHealthy, prs: [pr(1)], tests: { 1: t } }))).includes('dequeue'));
+    }
+  }
 });
 
 test('a queued run waits for a runner without a timeout', () => {

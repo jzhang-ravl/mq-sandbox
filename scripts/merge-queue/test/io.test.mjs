@@ -427,3 +427,32 @@ test('execute: full re-run, dispatch again, pause', async () => {
   assert.deepEqual(issue.body.labels, ['queue:paused']);
   assert.match(issue.body.body, /CI never started/);
 });
+
+test('merge: a "not yet" refusal leaves the PR alone for the next run', async () => {
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'PUT /pulls/4/merge': fail(405, 'Required status check "Tests" is expected.'),
+  });
+  assert.equal(await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1' }, noop), false);
+  assert.deepEqual(comments(gh, 4), []);
+  assert.ok(!gh.calls.some((c) => c.method === 'DELETE'));
+});
+
+test('dequeue tells the author before removing the label', async () => {
+  const gh = fakeGitHub();
+  await execute(gh, config, { type: 'dequeue', pr: 4, reason: 'r' }, noop);
+  const order = gh.calls.map((c) => `${c.method} ${c.path}`);
+  assert.ok(order.indexOf('POST /issues/4/comments') < order.indexOf('DELETE /issues/4/labels/queue'));
+});
+
+test('checkMainRun: a GitHub or runner failure on main is re-run, never paused for', async () => {
+  const lost = [{ conclusion: 'failure', steps: [{ name: 'Run tests', conclusion: 'cancelled' }] }];
+  const routes = { 'GET /git/ref/heads/main': { object: { sha: 'main1' } } };
+  const gh = fakeGitHub({ ...routes, 'GET /actions/runs/31/attempts/2/jobs?per_page=100': lost });
+  assert.equal(await checkMainRun(gh, config, mainRun(), noop), null);
+  assert.ok(has(gh, 'POST', '/actions/runs/31/rerun'));
+  assert.ok(!has(gh, 'POST', '/issues'));
+  const spent = fakeGitHub({ ...routes, 'GET /actions/runs/31/attempts/9/jobs?per_page=100': lost });
+  assert.equal(await checkMainRun(spent, config, mainRun({ run_attempt: 9 }), noop), null);
+  assert.ok(!has(spent, 'POST', '/issues'));
+});

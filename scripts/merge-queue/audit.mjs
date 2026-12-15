@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { github } from './github.mjs';
 import { isPaused, mainSha } from './snapshot.mjs';
 import { pause } from './execute.mjs';
+import { classifyAttempt } from './decide.mjs';
 
 export function bypassReason(message) {
   return message.match(/^Bypass-reason:\s*(.+)$/im)?.[1].trim() ?? null;
@@ -64,6 +65,17 @@ export async function checkMainRun(gh, config, run, log = console.log) {
   if (!run || run.head_branch !== config.baseBranch || run.event !== 'workflow_dispatch') return null;
   if (!run.path?.endsWith(`/${config.ciWorkflow}`)) return null;
   if (['success', 'cancelled', 'skipped'].includes(run.conclusion)) return null;
+  // GitHub or runner trouble says nothing about main: re-run it, and never pause for it.
+  const jobs = await gh.paginate(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, 'jobs');
+  if (classifyAttempt(run.conclusion, jobs) === 'infra') {
+    if (run.run_attempt <= 1 + (config.infraRetries ?? 3)) {
+      await gh.req('POST', `/actions/runs/${run.id}/rerun`);
+      log(`CI on ${config.baseBranch} at ${run.head_sha.slice(0, 7)} hit a GitHub or runner error, re-running`);
+    } else {
+      log(`CI on ${config.baseBranch} at ${run.head_sha.slice(0, 7)} keeps hitting GitHub or runner errors; not pausing for it`);
+    }
+    return null;
+  }
   if (run.run_attempt <= config.flakeRetries) {
     await gh.req('POST', `/actions/runs/${run.id}/rerun-failed-jobs`);
     log(`CI failed on ${config.baseBranch} at ${run.head_sha.slice(0, 7)}, re-running failed jobs once`);

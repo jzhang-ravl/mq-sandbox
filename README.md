@@ -8,8 +8,12 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
 - A PR is eligible when it is open, not a draft, from a branch in this repo, and its required checks (`requiredChecks` in `.github/merge-queue.json`) are green.
 - If the PR is already up to date with main, or its own latest CI run tested a merge with the current main (CI's `run-name` records that merge commit), it merges straight away. Otherwise the queue builds `mq/<pr>` (main plus the PR, made through the API, so the author's branch is untouched) and runs CI on it.
 - Green: squash-merge as the App, pinned to the tested head, then check that the landed tree matches the tested tree (if not, the queue pauses itself).
-- Red because the tests failed: re-run failed jobs once, then remove the label with a comment and the run link. A conflict, new commits pushed during the test, or a CI timeout also removes the label.
-- Red because GitHub or the runner failed (the run never started, was cancelled, a runner was lost, or a setup step such as checkout failed): re-run the whole run, up to `infraRetries` times, without using the flake retry. While githubstatus.com reports an Actions incident, the queue holds the PR instead: no re-runs, no removal, and it carries on at the next event after recovery. A run waiting for a runner never times out, and a lost CI dispatch is sent again.
+- Red because the tests failed: re-run failed jobs once, then remove the label with a comment and the run link. A conflict or new commits pushed during the test also removes the label.
+- Rule for everything else: the queue removes a PR only when the PR is certainly the cause. When GitHub could be at fault, it waits or pauses and leaves the PR as it is.
+  - Red because GitHub or the runner failed (the run never started, was cancelled, a runner was lost, a setup step such as checkout failed, or it ran past `ciTimeoutMinutes` and was cancelled): re-run the whole run, up to `infraRetries` times, without using the flake retry. After that the queue pauses itself; the PR keeps its place.
+  - While githubstatus.com reports an Actions incident, the queue holds the PR: no re-runs. A run waiting for a runner never times out, and a lost CI dispatch is sent again.
+  - A PR whose own checks are red keeps its label and is skipped until they pass (like auto-merge), since an outage can turn them red too.
+  - A merge refusal that means "not yet" (a check still reporting, a merge in progress) is retried on the next run.
 - GitHub API reads are retried on 429 and 5xx. Writes are not; the next run re-reads the state and carries on.
 - If main moves during a test, the PR is tested again.
 - The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step.

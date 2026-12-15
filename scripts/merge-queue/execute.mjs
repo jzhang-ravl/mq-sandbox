@@ -20,11 +20,17 @@ export async function removeLabels(gh, config, pr) {
   }
 }
 
+// Comment first: if a later call fails, the author has been told and the next run
+// finishes the job, rather than a PR silently losing its label.
 export async function dequeue(gh, config, pr, reason, url) {
+  await comment(gh, pr, `Removed from the merge queue: ${reason}${url ? `\n\nRun: ${url}` : ''}`);
   await removeLabels(gh, config, pr);
   await deleteTestBranch(gh, config, pr);
-  await comment(gh, pr, `Removed from the merge queue: ${reason}${url ? `\n\nRun: ${url}` : ''}`);
 }
+
+// Merge refusals that say "not yet" rather than "no": checks still reporting, a
+// merge already in progress, GitHub busy. The PR is left alone and tried again.
+const TRANSIENT_REFUSAL = /is expected|in progress|try again|timed out|temporarily|being processed/i;
 
 export async function pause(gh, config, by, reason) {
   await gh.req('POST', '/issues', {
@@ -86,6 +92,10 @@ async function merge(gh, config, a, log) {
     res = await gh.req('PUT', `/pulls/${a.pr}/merge`, body);
   } catch (e) {
     if (![405, 409, 422].includes(e.status)) throw e;
+    if (TRANSIENT_REFUSAL.test(e.message)) {
+      log(`#${a.pr}: GitHub refused the merge for now (${e.message}); trying again next run`);
+      return false;
+    }
     await dequeue(gh, config, a.pr, `GitHub refused the merge (${e.message}).`);
     return true;
   }

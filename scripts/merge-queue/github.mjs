@@ -7,7 +7,12 @@ export class GitHubError extends Error {
   }
 }
 
-export function github({ token, repo, api = 'https://api.github.com', fetchImpl = fetch }) {
+// GETs are retried on 429, 5xx and network errors (GitHub has short blips). Writes are
+// not: a write that timed out may have happened, and the next run re-reads the state.
+const RETRYABLE = (status) => status === 429 || status >= 500;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function github({ token, repo, api = 'https://api.github.com', fetchImpl = fetch, retryDelays = [1000, 4000, 10000] }) {
   const base = `${api}/repos/${repo}`;
   const headers = {
     authorization: `Bearer ${token}`,
@@ -17,6 +22,18 @@ export function github({ token, repo, api = 'https://api.github.com', fetchImpl 
   };
 
   async function send(method, url, body) {
+    for (let attempt = 0; ; attempt++) {
+      const retry = method === 'GET' && attempt < retryDelays.length;
+      try {
+        return await sendOnce(method, url, body);
+      } catch (e) {
+        if (!retry || (e instanceof GitHubError && !RETRYABLE(e.status))) throw e;
+        await wait(retryDelays[attempt]);
+      }
+    }
+  }
+
+  async function sendOnce(method, url, body) {
     const res = await fetchImpl(url, {
       method,
       headers: body ? { ...headers, 'content-type': 'application/json' } : headers,

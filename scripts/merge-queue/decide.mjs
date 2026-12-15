@@ -3,14 +3,16 @@
 // (labels, the mq/<pr> branch and its parents, CI runs on that branch).
 //
 // Snapshot shape:
-//   config, now (ms), paused (bool), mainSha
+//   config, now (ms), paused (bool), mainSha, actionsHealthy (true | false | null = unknown)
 //   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
 //             checks: { <name>: { status, conclusion, url } },
 //             prCi: { runId, url, base, tree, checks } | null }]   (what the PR's own CI tested)
 //   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete, checks,
-//                    run: { id, status, conclusion, attempt, url, createdAt, startedAt } | null } }
+//                    run: { id, status, conclusion, attempt, url, createdAt, startedAt,
+//                           history: ['pass' | 'fail' | 'infra', ...] (failed runs only) } | null } }
 
 const PASSING = new Set(['success', 'neutral', 'skipped']);
+const DISPATCH_GRACE_MINUTES = 5;
 
 export function checkState(pr, required) {
   let pending = false;
@@ -39,6 +41,24 @@ export function queueRunVerdict(checks, names) {
   if (failed.length) return `${failed.map((n) => `"${n}"`).join(', ')} did not pass`;
   if (!names.some((n) => checks[n].conclusion === 'success')) return 'every required check was skipped';
   return null;
+}
+
+// Setup steps fail when GitHub or the runner does, not when the tests do.
+const SETUP_STEP = /^(set up job|initialize containers|complete job)$|actions\/checkout/i;
+
+// Classifies one failed attempt of a CI run. 'infra' means GitHub or the runner
+// failed: the run never started, was cancelled, or a job failed without any of
+// its own steps failing (a lost runner) or failed while setting up. A job that
+// failed inside a real step is 'fail'. Cancelled jobs alone are ignored, because
+// a matrix cancels its other shards when one fails for real.
+export function classifyAttempt(conclusion, jobs) {
+  if (['startup_failure', 'cancelled', 'stale'].includes(conclusion)) return 'infra';
+  const failed = jobs.filter((j) => j.conclusion === 'failure');
+  const infra = failed.some((j) => {
+    const bad = (j.steps ?? []).filter((st) => st.conclusion === 'failure');
+    return bad.length === 0 || bad.every((st) => SETUP_STEP.test(st.name));
+  });
+  return infra ? 'infra' : 'fail';
 }
 
 const dequeue = (pr, reason, url) => ({ type: 'dequeue', pr: pr.number, reason, url });
@@ -118,16 +138,28 @@ function nextStep(pr, test, s) {
   const run = test.run;
   const minutes = (since) => (now - Date.parse(since)) / 60000;
 
+  const actionsDown = s.actionsHealthy === false;
+  const hold = { type: 'idle', reason: `GitHub Actions is reporting problems; holding #${n} until it recovers` };
+
+  // No run yet: the dispatch may have been lost. Never the PR's fault, so it is
+  // never removed for this. Dispatch again, and pause if CI never starts at all.
   if (!run) {
-    return minutes(test.createdAt) > config.ciTimeoutMinutes
-      ? [dequeue(pr, `queue CI did not start within ${config.ciTimeoutMinutes} minutes.`)]
-      : [{ type: 'idle', reason: `waiting for queue CI to start for #${n}` }];
+    const waited = minutes(test.createdAt);
+    if (waited <= DISPATCH_GRACE_MINUTES) return [{ type: 'idle', reason: `waiting for queue CI to start for #${n}` }];
+    if (actionsDown) return [hold];
+    if (waited > config.ciTimeoutMinutes) {
+      return [{ type: 'pause', reason: `queue CI for #${n} has not started after ${Math.round(waited)} minutes, though GitHub Actions reports no problems. Check that ${config.ciWorkflow} can run on ${config.testBranchPrefix}* branches.` }];
+    }
+    return [{ type: 'dispatch', pr: n, reason: `queue CI had not started after ${Math.round(waited)} minutes` }];
   }
 
   if (run.status !== 'completed') {
-    return minutes(run.startedAt ?? run.createdAt) > config.ciTimeoutMinutes
-      ? [{ type: 'cancel', runId: run.id }, dequeue(pr, `queue CI took longer than ${config.ciTimeoutMinutes} minutes.`, run.url)]
-      : [{ type: 'idle', reason: `testing #${n}` }];
+    // Queued runs wait for a runner, however long: during an outage that is not the PR's fault.
+    if (run.status !== 'in_progress') return [{ type: 'idle', reason: `queue CI for #${n} is waiting for a runner` }];
+    if (minutes(run.startedAt ?? run.createdAt) <= config.ciTimeoutMinutes) return [{ type: 'idle', reason: `testing #${n}` }];
+    // Too slow during an outage: cancel and retry once Actions recovers (a cancelled run counts as infra).
+    if (actionsDown) return [{ type: 'cancel', runId: run.id }, hold];
+    return [{ type: 'cancel', runId: run.id }, dequeue(pr, `queue CI took longer than ${config.ciTimeoutMinutes} minutes.`, run.url)];
   }
 
   if (run.conclusion === 'success') {
@@ -138,8 +170,21 @@ function nextStep(pr, test, s) {
     return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
   }
 
-  if (run.attempt <= config.flakeRetries) {
-    return [{ type: 'rerun', pr: n, runId: run.id }];
+  const history = run.history ?? Array(run.attempt).fill('fail');
+  const count = (kind) => history.filter((h) => h === kind).length;
+
+  if (history.at(-1) === 'infra') {
+    if (actionsDown) return [hold];
+    const infra = count('infra');
+    if (infra > (config.infraRetries ?? 3)) {
+      return [dequeue(pr, `queue CI failed ${infra} times for reasons outside the tests (runner or GitHub errors) while GitHub Actions reported no problems. Add the label again to retry.`, run.url)];
+    }
+    return [{ type: 'rerun', pr: n, runId: run.id, full: true, reason: 'GitHub or the runner failed' }];
+  }
+
+  const fails = count('fail');
+  if (fails <= config.flakeRetries) {
+    return [{ type: 'rerun', pr: n, runId: run.id, reason: 'tests failed, retrying once in case of a flake' }];
   }
 
   const times = run.attempt > 1 ? ` (${run.attempt} attempts)` : '';

@@ -2,14 +2,14 @@ name: Merge queue audit
 on:
   push:
     branches: [main]
-permissions:
-  contents: read
-  issues: write
-  actions: write
-  pull-requests: read
+permissions: {}
 jobs:
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The App token, not GITHUB_TOKEN: CI started with GITHUB_TOKEN does not trigger
+    # workflow_run, so the queue would never see a red main after a bypass.
+    environment: merge-queue
     steps:
       - uses: actions/checkout@v7
         with:
@@ -17,6 +17,14 @@ jobs:
           sparse-checkout: |
             .github/merge-queue.json
             scripts/merge-queue
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_PRIVATE_KEY }}
       - run: node scripts/merge-queue/audit.mjs
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}

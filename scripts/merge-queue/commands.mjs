@@ -69,13 +69,10 @@ async function landNow(gh, config, issue, user, rest) {
   }
   await removeLabels(gh, config, args.pr);
   await deleteTestBranch(gh, config, args.pr);
-  const note = `Landed by @${user} with \`/queue land-now\`, without a queue test.\n\nReason: ${args.reason}\n\nCommit: ${res.sha}`;
+  // CI on the new main: if it fails, the queue pauses itself (checkMainRun).
+  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref: config.baseBranch });
+  const note = `Landed by @${user} with \`/queue land-now\`, without a queue test.\n\nReason: ${args.reason}\n\nCommit: ${res.sha}\n\nCI was started on ${config.baseBranch}. If it fails, the queue pauses itself until ${config.baseBranch} is fixed.`;
   await comment(gh, args.pr, note);
-  await gh.req('POST', '/issues', {
-    title: `Queue bypass: #${args.pr} landed without a queue test`,
-    body: `${note}\n\nRequested in #${issue}. Check that ${config.baseBranch} is green.`,
-    labels: [config.labels.bypass],
-  });
   if (issue !== args.pr) await comment(gh, issue, `Landed #${args.pr} as ${res.sha}.`);
 }
 

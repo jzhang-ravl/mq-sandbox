@@ -1,4 +1,6 @@
 // Reads the queue's state from GitHub into the shape decide() expects.
+import { classifyAttempt } from './decide.mjs';
+import { actionsHealthy } from './status.mjs';
 
 export const testRef = (config, pr) => `${config.testBranchPrefix}${pr}`;
 
@@ -80,6 +82,22 @@ export async function prCiState(gh, config, headSha) {
   return { runId: r.id, url: r.html_url, base: commit.parents[0].sha, tree: commit.tree.sha, checks };
 }
 
+// One entry per attempt of a failed run: 'pass', 'fail' (the tests failed) or
+// 'infra' (GitHub or the runner failed), so flakes and outages get separate budgets.
+async function runHistory(gh, r) {
+  const history = [];
+  for (let a = 1; a <= r.run_attempt; a++) {
+    const attempt = a === r.run_attempt ? r : await gh.get(`/actions/runs/${r.id}/attempts/${a}`);
+    if (attempt.conclusion === 'success') {
+      history.push('pass');
+      continue;
+    }
+    const jobs = await gh.paginate(`/actions/runs/${r.id}/attempts/${a}/jobs?per_page=100`, 'jobs');
+    history.push(classifyAttempt(attempt.conclusion, jobs));
+  }
+  return history;
+}
+
 async function testState(gh, config, ref) {
   const prefix = `refs/heads/${config.testBranchPrefix}`;
   const pr = Number(ref.ref.slice(prefix.length));
@@ -95,6 +113,7 @@ async function testState(gh, config, ref) {
   );
   const r = runs[0];
   const checks = r?.status === 'completed' ? await latestChecks(gh, commit.sha, queueChecksOf(config)) : {};
+  const history = r?.status === 'completed' && r.conclusion !== 'success' ? await runHistory(gh, r) : undefined;
   return {
     checks,
     pr,
@@ -112,13 +131,15 @@ async function testState(gh, config, ref) {
           url: r.html_url,
           createdAt: r.created_at,
           startedAt: r.run_started_at,
+          history,
         }
       : null,
   };
 }
 
 // overrides.paused: set by a /queue pause|resume handled in this same run.
-export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
+// health: how to ask whether GitHub Actions is healthy (a stub in tests).
+export async function snapshot(gh, config, now = Date.now(), overrides = {}, health = actionsHealthy) {
   const main = await mainSha(gh, config);
   const labels = [config.labels.queue, config.labels.hotfix];
   const pulls = await gh.paginate(`/pulls?state=open&base=${encodeURIComponent(config.baseBranch)}&per_page=100`);
@@ -134,5 +155,9 @@ export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
     if (t) tests[t.pr] = t;
   }
 
-  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests };
+  // Only asked when a queue run is unfinished or failed, which is when it matters.
+  const unsure = Object.values(tests).some((t) => t.run && t.run.conclusion !== 'success');
+  const healthy = unsure ? await health() : null;
+
+  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests, actionsHealthy: healthy };
 }

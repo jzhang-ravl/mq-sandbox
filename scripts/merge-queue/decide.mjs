@@ -6,7 +6,7 @@
 //   config, now (ms), paused (bool), mainSha
 //   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
 //             checks: { <name>: { status, conclusion, url } } }]
-//   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete,
+//   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete, checks,
 //                    run: { id, status, conclusion, attempt, url, createdAt, startedAt } | null } }
 
 const PASSING = new Set(['success', 'neutral', 'skipped']);
@@ -27,6 +27,17 @@ export function queueOrder(prs, config) {
     .filter((p) => !p.draft && (p.labels.includes(queue) || p.labels.includes(hotfix)))
     .map((p) => ({ ...p, hotfix: p.labels.includes(hotfix) }))
     .sort((a, b) => (b.hotfix - a.hotfix) || a.queuedAt.localeCompare(b.queuedAt) || a.number - b.number);
+}
+
+// Returns why a successful queue run does not count, or null if it does.
+// Every named check must have passed (skipped allowed), and at least one must have run.
+export function queueRunVerdict(checks, names) {
+  const missing = names.filter((n) => !checks[n] || checks[n].status !== 'completed');
+  if (missing.length) return `the check${missing.length > 1 ? 's' : ''} ${missing.map((n) => `"${n}"`).join(', ')} did not report`;
+  const failed = names.filter((n) => !PASSING.has(checks[n].conclusion));
+  if (failed.length) return `${failed.map((n) => `"${n}"`).join(', ')} did not pass`;
+  if (!names.some((n) => checks[n].conclusion === 'success')) return 'every required check was skipped';
+  return null;
 }
 
 const dequeue = (pr, reason, url) => ({ type: 'dequeue', pr: pr.number, reason, url });
@@ -56,8 +67,9 @@ export function decide(s) {
     else live.push(pr);
   }
 
-  // A PR whose queue CI is running keeps its turn, even if a hotfix arrives.
-  const inFlight = live.find((p) => testOf(p)?.run?.status && testOf(p).run.status !== 'completed');
+  // Once the queue starts testing a PR, it finishes that PR (merge, re-test or
+  // remove) before starting another, even if a hotfix arrives meanwhile.
+  const inFlight = live.find((p) => testOf(p));
 
   for (const pr of inFlight ? [inFlight] : live) {
     if (checkState(pr, config.requiredChecks).state === 'pending') continue;
@@ -88,7 +100,7 @@ function nextStep(pr, test, s) {
   if (!test) {
     // Already up to date with main and green: its own CI tested exactly what will land.
     if (pr.behindBy === 0) {
-      return [{ type: 'merge', pr: n, head: pr.headSha, base: mainSha, expectTree: pr.headTree, via: 'up to date with main' }];
+      return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: pr.headTree, via: 'up to date with main' }];
     }
     return [{ type: 'build', pr: n, head: pr.headSha, base: mainSha, reason: 'test on current main' }];
   }
@@ -113,7 +125,11 @@ function nextStep(pr, test, s) {
   }
 
   if (run.conclusion === 'success') {
-    return [{ type: 'merge', pr: n, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
+    // A green run is not enough: a run can succeed while skipping every job.
+    const names = config.queueChecks ?? config.requiredChecks;
+    const verdict = queueRunVerdict(test.checks ?? {}, names);
+    if (verdict) return [dequeue(pr, `queue CI passed but ${verdict}, so nothing was proven. Check the CI workflow and dispatch inputs.`, run.url)];
+    return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
   }
 
   if (run.attempt <= config.flakeRetries) {

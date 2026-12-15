@@ -64,7 +64,8 @@ async function build(gh, config, a, log) {
     await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`);
     return true;
   }
-  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref });
+  const inputs = config.ciDispatchInputs ?? {};
+  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, Object.keys(inputs).length ? { ref, inputs } : { ref });
   log(`#${a.pr}: built ${ref} (${a.reason}), CI started`);
   return false;
 }
@@ -76,7 +77,9 @@ async function merge(gh, config, a, log) {
   }
   let res;
   try {
-    res = await gh.req('PUT', `/pulls/${a.pr}/merge`, { merge_method: 'squash', sha: a.head });
+    const body = { merge_method: 'squash', sha: a.head };
+    if (a.title) body.commit_title = `${a.title} (#${a.pr})`;
+    res = await gh.req('PUT', `/pulls/${a.pr}/merge`, body);
   } catch (e) {
     if (![405, 409, 422].includes(e.status)) throw e;
     await dequeue(gh, config, a.pr, `GitHub refused the merge (${e.message}).`);

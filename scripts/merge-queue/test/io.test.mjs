@@ -70,6 +70,23 @@ test('build: nothing to merge (204) removes the PR', async () => {
   assert.match(comments(gh, 4)[0], /already on main/);
 });
 
+test('build: passes configured dispatch inputs', async () => {
+  const gh = fakeGitHub({ 'POST /merges': { sha: 'm4' } });
+  const cfg = { ...config, ciDispatchInputs: { update_baseline: 'false' } };
+  await execute(gh, cfg, { type: 'build', pr: 4, head: 'h4', base: 'main1' }, noop);
+  assert.deepEqual(gh.calls.at(-1).body, { ref: 'mq/4', inputs: { update_baseline: 'false' } });
+});
+
+test('merge: squash title is "<PR title> (#n)"', async () => {
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'PUT /pulls/4/merge': { sha: 'new1' },
+    'GET /git/commits/new1': { tree: { sha: 't' } },
+  });
+  await execute(gh, config, { type: 'merge', pr: 4, title: 'Add thing', head: 'h4', base: 'main1', expectTree: 't' }, noop);
+  assert.equal(gh.calls.find((c) => c.method === 'PUT').body.commit_title, 'Add thing (#4)');
+});
+
 test('merge: main moved since the decision, so no merge call', async () => {
   const gh = fakeGitHub({ 'GET /git/ref/heads/main': { object: { sha: 'main2' } } });
   const again = await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1', expectTree: 't' }, noop);
@@ -174,11 +191,11 @@ test('/queue resume closes pause issues', async () => {
 test('/queue land-now merges without a test and opens a bypass issue', async () => {
   const gh = fakeGitHub({
     ...role('maintain'),
-    'GET /pulls/12': { state: 'open', head: { sha: 'h12' } },
+    'GET /pulls/12': { state: 'open', title: 'Hotfix', head: { sha: 'h12' } },
     'PUT /pulls/12/merge': { sha: 'n12' },
   });
   await handleComment(gh, config, commentEvent('/queue land-now #12 prod down'), noop);
-  assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h12' });
+  assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h12', commit_title: 'Hotfix (#12)' });
   const issue = gh.calls.find((c) => c.method === 'POST' && c.path === '/issues');
   assert.deepEqual(issue.body.labels, ['queue-bypass']);
   assert.match(comments(gh, 12)[0], /Reason: prod down/);
@@ -243,7 +260,9 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
     'GET /commits/h4/check-runs?per_page=100': [
       { id: 1, name: 'Tests', status: 'completed', conclusion: 'failure', html_url: 'old' },
       { id: 2, name: 'Tests', status: 'completed', conclusion: 'success', html_url: 'new' },
+      { id: 3, name: 'Tests Shard 1', status: 'completed', conclusion: 'failure', html_url: 'shard' },
     ],
+    'GET /commits/m4/check-runs?per_page=100': [{ id: 9, name: 'Tests', status: 'completed', conclusion: 'success', html_url: 'q' }],
     'GET /compare/main1...h4': { behind_by: 2 },
     'GET /git/commits/h4': { tree: { sha: 'ht4' } },
     'GET /git/matching-refs/heads/mq/': [
@@ -269,4 +288,5 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
   assert.equal(s.tests[4].base, 'main1');
   assert.equal(s.tests[4].head, 'h4');
   assert.equal(s.tests[4].run.id, 77);
+  assert.equal(s.tests[4].checks.Tests.conclusion, 'success');
 });

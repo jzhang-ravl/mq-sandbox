@@ -1,35 +1,68 @@
 name: CI
 on:
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      skip_all:
+        description: Skip every test job (the run still succeeds)
+        type: boolean
+        default: false
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+# Stub CI shaped like a typical monorepo pipeline:
+# - "Detect Changes" decides whether the test jobs run. Docs-only PRs (*.md)
+#   skip them; dispatch runs everything unless skip_all is set.
+# - "Tests Shard N" do the work; "Tests" is the report job (the required check).
+# Controls, applied only when the change under test adds them (HEAD^1..HEAD):
+#   .ci/changes/<name>.outcome  pass | fail | flaky (dispatch runs fail on attempt 1)
+#   .ci/changes/<name>.sleep    seconds to wait
+# Persistent checks: .ci/forbid lists paths that must not exist; migrations/
+# must not contain two files with the same number prefix.
 jobs:
-  test:
-    name: Tests
+  changes:
+    name: Detect Changes
     runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # Stub CI controls, applied only when the change under test adds them
-      # (files changed between HEAD^1 and HEAD, which is main + this PR both
-      # for PR runs and for queue runs on mq/<pr>):
-      #   .ci/changes/<name>.outcome  pass | fail | flaky (queue runs fail on attempt 1)
-      #   .ci/changes/<name>.sleep    seconds to wait, to simulate slow CI
-      # .ci/forbid (persistent): paths that must not exist, to simulate two PRs
-      # that each pass alone but break when combined.
+      - id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          SKIP_ALL: ${{ inputs.skip_all }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if [ "$SKIP_ALL" = true ]; then echo run=false; else echo run=true; fi >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only HEAD^1 HEAD | grep -qv '\.md$'; then echo run=true; else echo run=false; fi >> "$GITHUB_OUTPUT"
+  shard:
+    name: Tests Shard ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - run: |
           outcome=pass; secs=0
-          base=$(git rev-parse HEAD^1 2>/dev/null || true)
-          if [ -n "$base" ]; then
-            for f in $(git diff --name-only --diff-filter=AM "$base" HEAD -- .ci/changes/); do
-              case "$f" in
-                *.outcome) outcome=$(cat "$f") ;;
-                *.sleep) secs=$(cat "$f") ;;
-              esac
-            done
-          fi
+          for f in $(git diff --name-only --diff-filter=AM HEAD^1 HEAD -- .ci/changes/); do
+            case "$f" in
+              *.outcome) outcome=$(cat "$f") ;;
+              *.sleep) secs=$(cat "$f") ;;
+            esac
+          done
           echo "outcome: $outcome, sleep: ${secs}s, event: $GITHUB_EVENT_NAME, attempt: $GITHUB_RUN_ATTEMPT"
           sleep "$secs"
           if [ "$outcome" = flaky ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
@@ -40,4 +73,17 @@ jobs:
               if [ -n "$f" ] && [ -e "$f" ]; then echo "incompatible: $f exists"; exit 1; fi
             done < .ci/forbid
           fi
+          dups=$(find migrations -maxdepth 1 -type f -printf '%f\n' 2>/dev/null | grep -oE '^[0-9]+' | sort | uniq -d)
+          if [ -n "$dups" ]; then echo "duplicate migration numbers: $dups"; exit 1; fi
           [ "$outcome" = pass ] || [ "$outcome" = flaky ]
+  tests:
+    name: Tests
+    needs: [changes, shard]
+    if: always() && needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULT: ${{ needs.shard.result }}
+        run: |
+          echo "shards: $RESULT"
+          [ "$RESULT" = success ]

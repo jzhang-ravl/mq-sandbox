@@ -11,17 +11,25 @@ export async function isPaused(gh, config) {
   return open.length > 0;
 }
 
+export const queueChecksOf = (config) => config.queueChecks ?? config.requiredChecks;
+
+// Latest check run per name, matched exactly (so "Tests" never matches "Tests Shard 1").
+async function latestChecks(gh, sha, names) {
+  const runs = await gh.paginate(`/commits/${sha}/check-runs?per_page=100`, 'check_runs');
+  const checks = {};
+  for (const name of names) {
+    const latest = runs.filter((r) => r.name === name).sort((a, b) => b.id - a.id)[0];
+    if (latest) checks[name] = { status: latest.status, conclusion: latest.conclusion, url: latest.html_url };
+  }
+  return checks;
+}
+
 async function prState(gh, config, p, main) {
   const labels = [config.labels.queue, config.labels.hotfix];
   const events = await gh.paginate(`/issues/${p.number}/events?per_page=100`);
   const labelled = events.filter((e) => e.event === 'labeled' && labels.includes(e.label?.name));
 
-  const runs = await gh.paginate(`/commits/${p.head.sha}/check-runs?per_page=100`, 'check_runs');
-  const checks = {};
-  for (const name of config.requiredChecks) {
-    const latest = runs.filter((r) => r.name === name).sort((a, b) => b.id - a.id)[0];
-    if (latest) checks[name] = { status: latest.status, conclusion: latest.conclusion, url: latest.html_url };
-  }
+  const checks = await latestChecks(gh, p.head.sha, config.requiredChecks);
 
   const compare = await gh.get(`/compare/${main}...${p.head.sha}`);
   const head = await gh.get(`/git/commits/${p.head.sha}`);
@@ -54,7 +62,9 @@ async function testState(gh, config, ref) {
     `/actions/workflows/${config.ciWorkflow}/runs?branch=${branch}&head_sha=${commit.sha}&per_page=5`,
   );
   const r = runs[0];
+  const checks = r?.status === 'completed' ? await latestChecks(gh, commit.sha, queueChecksOf(config)) : {};
   return {
+    checks,
     pr,
     sha: commit.sha,
     base: commit.parents[0].sha,

@@ -1,0 +1,18 @@
+# Stands in for automation that reads an issue number from new branch names
+# like <type>/<number>-<slug>. It fails when a branch name would be treated as
+# an issue reference, so queue test branches must not look like one.
+name: Branch status
+on: create
+permissions: {}
+jobs:
+  parse:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ "$BRANCH" =~ ^[^/]+/([0-9]+)(-|$) ]]; then
+            echo "branch $BRANCH would be read as issue #${BASH_REMATCH[1]}"; exit 1
+          fi
+          echo "branch $BRANCH: no issue reference"

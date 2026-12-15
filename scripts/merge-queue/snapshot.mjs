@@ -6,9 +6,13 @@ export async function mainSha(gh, config) {
   return (await gh.get(`/git/ref/heads/${config.baseBranch}`)).object.sha;
 }
 
+// The issue list can lag a just-closed issue, so confirm each hit directly.
 export async function isPaused(gh, config) {
-  const open = await gh.get(`/issues?state=open&labels=${encodeURIComponent(config.labels.paused)}&per_page=1`);
-  return open.length > 0;
+  const listed = await gh.get(`/issues?state=open&labels=${encodeURIComponent(config.labels.paused)}`);
+  for (const i of listed) {
+    if ((await gh.get(`/issues/${i.number}`)).state === 'open') return true;
+  }
+  return false;
 }
 
 export const queueChecksOf = (config) => config.queueChecks ?? config.requiredChecks;
@@ -85,7 +89,8 @@ async function testState(gh, config, ref) {
   };
 }
 
-export async function snapshot(gh, config, now = Date.now()) {
+// overrides.paused: set by a /queue pause|resume handled in this same run.
+export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
   const main = await mainSha(gh, config);
   const labels = [config.labels.queue, config.labels.hotfix];
   const pulls = await gh.paginate(`/pulls?state=open&base=${encodeURIComponent(config.baseBranch)}&per_page=100`);
@@ -101,5 +106,5 @@ export async function snapshot(gh, config, now = Date.now()) {
     if (t) tests[t.pr] = t;
   }
 
-  return { config, now, paused: await isPaused(gh, config), mainSha: main, prs, tests };
+  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests };
 }

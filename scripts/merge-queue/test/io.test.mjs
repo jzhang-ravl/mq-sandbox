@@ -184,7 +184,7 @@ test('/queue pause needs maintain and a reason', async () => {
 
 test('/queue resume closes pause issues', async () => {
   const gh = fakeGitHub({ ...role('maintain'), 'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }] });
-  assert.equal(await handleComment(gh, config, commentEvent('/queue resume'), noop), true);
+  assert.deepEqual(await handleComment(gh, config, commentEvent('/queue resume'), noop), { paused: false });
   assert.ok(gh.calls.some((c) => c.method === 'PATCH' && c.path === '/issues/9' && c.body.state === 'closed'));
 });
 
@@ -289,4 +289,23 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
   assert.equal(s.tests[4].head, 'h4');
   assert.equal(s.tests[4].run.id, 77);
   assert.equal(s.tests[4].checks.Tests.conclusion, 'success');
+});
+
+test('isPaused ignores a pause issue the list still shows but that is already closed', async () => {
+  const { isPaused } = await import('../snapshot.mjs');
+  const gh = fakeGitHub({
+    'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }],
+    'GET /issues/9': { number: 9, state: 'closed' },
+  });
+  assert.equal(await isPaused(gh, config), false);
+  const gh2 = fakeGitHub({
+    'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }],
+    'GET /issues/9': { number: 9, state: 'open' },
+  });
+  assert.equal(await isPaused(gh2, config), true);
+});
+
+test('/queue pause reports the new state for the same run', async () => {
+  const gh = fakeGitHub(role('admin'));
+  assert.deepEqual(await handleComment(gh, config, commentEvent('/queue pause drill'), noop), { paused: true });
 });

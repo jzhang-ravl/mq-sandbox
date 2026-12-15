@@ -18,9 +18,9 @@ const log = (msg) => {
   lines.push(`- ${msg}`);
 };
 
-async function reconcile() {
+async function reconcile(overrides = {}) {
   for (let step = 1; step <= config.maxStepsPerRun; step++) {
-    const actions = decide(await snapshot(gh, config));
+    const actions = decide(await snapshot(gh, config, Date.now(), overrides));
     if (config.mode === 'dry-run') {
       for (const a of actions) log(`dry-run: would ${JSON.stringify(a)}`);
       return;
@@ -33,8 +33,8 @@ async function reconcile() {
 }
 
 try {
-  if (env.GITHUB_EVENT_NAME === 'issue_comment') await handleComment(gh, config, event, log);
-  await reconcile();
+  const result = env.GITHUB_EVENT_NAME === 'issue_comment' ? await handleComment(gh, config, event, log) : null;
+  await reconcile(typeof result === 'object' && result ? result : {});
 } finally {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `### Merge queue\n\n${lines.join('\n') || '- nothing to do'}\n`);
 }

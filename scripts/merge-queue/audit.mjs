@@ -64,10 +64,26 @@ export async function audit(gh, config, event, actor, log = console.log) {
   return unqueued;
 }
 
-// Called for every completed CI run. A failed CI run on the base branch (started by
-// the audit or by land-now) means main is red: every queue test would fail, so the
-// queue pauses itself. Returns { paused: true } when it paused.
-export async function checkMainRun(gh, config, run, log = console.log) {
+// Called on every queue run (not per event: a busy queue can drop events). Looks at
+// the CI run that the audit or land-now started on the current main. If main is red,
+// every queue test would fail, so the queue pauses itself. Returns { paused: true }
+// when it paused.
+export async function checkMain(gh, config, log = console.log) {
+  const sha = await mainSha(gh, config);
+  const { workflow_runs: runs = [] } = await gh.get(
+    `/actions/workflows/${config.ciWorkflow}/runs?branch=${encodeURIComponent(config.baseBranch)}&event=workflow_dispatch&head_sha=${sha}&per_page=1`,
+  );
+  const run = runs[0];
+  if (!run || run.status !== 'completed') return null;
+  return checkMainRun(gh, config, run, log, sha);
+}
+
+// A re-run asked for by an earlier queue run may not show yet: GitHub then refuses a second one.
+const rerun = (gh, path) => gh.req('POST', path).catch((e) => {
+  if (![403, 409].includes(e.status)) throw e;
+});
+
+export async function checkMainRun(gh, config, run, log = console.log, sha = null) {
   if (!run || run.head_branch !== config.baseBranch || run.event !== 'workflow_dispatch') return null;
   if (!run.path?.endsWith(`/${config.ciWorkflow}`)) return null;
   if (['success', 'cancelled', 'skipped'].includes(run.conclusion)) return null;
@@ -75,7 +91,7 @@ export async function checkMainRun(gh, config, run, log = console.log) {
   const jobs = await gh.paginate(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, 'jobs');
   if (classifyAttempt(run.conclusion, jobs) === 'infra') {
     if (run.run_attempt <= 1 + (config.infraRetries ?? 3)) {
-      await gh.req('POST', `/actions/runs/${run.id}/rerun`);
+      await rerun(gh, `/actions/runs/${run.id}/rerun`);
       log(`CI on ${config.baseBranch} at ${run.head_sha.slice(0, 7)} hit a GitHub or runner error, re-running`);
     } else {
       log(`CI on ${config.baseBranch} at ${run.head_sha.slice(0, 7)} keeps hitting GitHub or runner errors; not pausing for it`);
@@ -83,15 +99,18 @@ export async function checkMainRun(gh, config, run, log = console.log) {
     return null;
   }
   if (run.run_attempt <= config.flakeRetries) {
-    await gh.req('POST', `/actions/runs/${run.id}/rerun-failed-jobs`);
+    await rerun(gh, `/actions/runs/${run.id}/rerun-failed-jobs`);
     log(`CI failed on ${config.baseBranch} at ${run.head_sha.slice(0, 7)}, re-running failed jobs once`);
     return null;
   }
-  if ((await mainSha(gh, config)) !== run.head_sha) return null;
+  if ((sha ?? (await mainSha(gh, config))) !== run.head_sha) return null;
   if (await isPaused(gh, config)) return null;
+  // Already paused for this run and resumed by someone: don't pause again for it.
+  const past = await gh.get(`/issues?state=closed&labels=${encodeURIComponent(config.labels.paused)}&per_page=20`);
+  if (past.some((i) => i.body?.includes(run.html_url))) return null;
   await pause(gh, config, 'the merge queue',
     `CI failed on \`${config.baseBranch}\` at ${run.head_sha.slice(0, 7)} after a change that skipped the queue (${run.html_url}). ` +
-    `Every queue test would fail until it is fixed. Fix ${config.baseBranch} (for example with \`/queue land-now\`), then \`/queue resume\`.`);
+    `Every queue test would fail until it is fixed. Fix ${config.baseBranch} (for example with land-now in Merge queue control), then resume.`);
   log(`CI failed on ${config.baseBranch} at ${run.head_sha.slice(0, 7)}: queue paused`);
   return { paused: true };
 }

@@ -1,6 +1,7 @@
 // Carries out decide()'s actions. Each returns true when the repo changed in a
 // way that means the queue should look again in the same run.
-import { mainSha, testRef } from './snapshot.mjs';
+import { isPaused, mainSha, testRef, testMessage } from './snapshot.mjs';
+import { setStatusCheck } from './status.mjs';
 
 const ignore = (...statuses) => (e) => {
   if (!statuses.includes(e.status)) throw e;
@@ -9,6 +10,9 @@ const ignore = (...statuses) => (e) => {
 export async function comment(gh, issue, body) {
   await gh.req('POST', `/issues/${issue}/comments`, { body });
 }
+
+// Test merges are built here first, so mq/pr-<n> only ever points at a finished build.
+const scratchRef = (config, pr) => `${config.testBranchPrefix.replace(/[^/]*$/, '')}build-${pr}`;
 
 export async function deleteTestBranch(gh, config, pr) {
   await gh.req('DELETE', `/git/refs/heads/${testRef(config, pr)}`).catch(ignore(404, 422));
@@ -22,22 +26,42 @@ export async function removeLabels(gh, config, pr) {
 
 // Comment first: if a later call fails, the author has been told and the next run
 // finishes the job, rather than a PR silently losing its label.
-export async function dequeue(gh, config, pr, reason, url) {
+export async function dequeue(gh, config, pr, reason, url, head) {
   await comment(gh, pr, `Removed from the merge queue: ${reason}${url ? `\n\nRun: ${url}` : ''}`);
   await removeLabels(gh, config, pr);
   await deleteTestBranch(gh, config, pr);
+  if (head) await setStatusCheck(gh, config, head, { conclusion: 'neutral', title: 'Removed from the merge queue', summary: reason });
 }
 
-// Merge refusals that say "not yet" rather than "no": checks still reporting, a
-// merge already in progress, GitHub busy. The PR is left alone and tried again.
-const TRANSIENT_REFUSAL = /is expected|in progress|try again|timed out|temporarily|being processed/i;
+// Merge refusals the PR certainly causes. Everything else GitHub says is either
+// "not yet" (retried next run) or unknown (the queue pauses, the PR keeps its place).
+const PR_REFUSALS = [
+  [/approving review|reviews? (is |are )?required|changes requested|code owner/i, 'it needs an approving review (or has changes requested). Add the label again once it is approved.'],
+  [/conflict/i, `it conflicts with the base branch. Update your branch, then add the label again.`],
+];
+const NOT_YET = /base branch was modified|head branch was modified|is expected|in progress|try again|timed out|temporarily|being processed|not mergeable/i;
 
 export async function pause(gh, config, by, reason) {
   await gh.req('POST', '/issues', {
     title: 'Merge queue paused',
-    body: `Paused by ${by}: ${reason}\n\nResume with \`/queue resume\` once it is safe.`,
+    body: `Paused by ${by}: ${reason}\n\nResume once it is safe: run **Merge queue control** with \`resume\` (Actions tab), or close this issue.`,
     labels: [config.labels.paused],
   });
+}
+
+// After STUCK_AFTER failed queue runs in a row plus this one, something is wrong that
+// re-running won't fix (a permission, a bad config, a bug). Pause with the error,
+// rather than failing silently on every run. PRs are not touched.
+export const STUCK_AFTER = 3;
+export async function pauseIfStuck(gh, config, workflowFile, err, log = console.log) {
+  if (config.mode !== 'on' || !workflowFile) return false;
+  const { workflow_runs: runs = [] } = await gh.get(`/actions/workflows/${workflowFile}/runs?status=completed&per_page=${STUCK_AFTER}`);
+  if (runs.length < STUCK_AFTER || runs.some((r) => r.conclusion !== 'failure')) return false;
+  if (await isPaused(gh, config)) return false;
+  await pause(gh, config, 'the merge queue',
+    `the last ${STUCK_AFTER + 1} queue runs failed with an error. Latest: ${err.message}. Check the merge queue run logs; PRs keep their places.`);
+  log(`queue runs keep failing, paused: ${err.message}`);
+  return true;
 }
 
 export async function dispatchCi(gh, config, ref) {
@@ -58,33 +82,24 @@ async function setRef(gh, ref, sha) {
 // then starts CI on it. No PR code runs here and the author's branch is untouched.
 async function build(gh, config, a, log) {
   const ref = testRef(config, a.pr);
-  await setRef(gh, ref, a.base);
+  const scratch = scratchRef(config, a.pr);
+  await setRef(gh, scratch, a.base);
   let merge;
   try {
-    merge = await gh.req('POST', '/merges', {
-      base: ref,
-      head: a.head,
-      commit_message: `mq: test #${a.pr} on ${config.baseBranch}\n\nbase ${a.base}\nhead ${a.head}`,
-    });
+    merge = await gh.req('POST', '/merges', { base: scratch, head: a.head, commit_message: testMessage(config, a.pr, a.base, a.head) });
   } catch (e) {
     if (e.status !== 409) throw e;
-    if (config.mode === 'shadow') {
-      await deleteTestBranch(gh, config, a.pr);
-      log(`shadow: #${a.pr} would be removed: it conflicts with ${config.baseBranch}`);
-      return false;
-    }
-    await dequeue(gh, config, a.pr, `it conflicts with ${config.baseBranch}. Update your branch, then add the label again.`);
+    await gh.req('DELETE', `/git/refs/heads/${scratch}`).catch(ignore(404, 422));
+    await dequeue(gh, config, a.pr, `it conflicts with ${config.baseBranch}. Update your branch, then add the label again.`, undefined, a.head);
     return true;
   }
   if (!merge) {
-    if (config.mode === 'shadow') {
-      await deleteTestBranch(gh, config, a.pr);
-      log(`shadow: #${a.pr} would be removed: its changes are already on ${config.baseBranch}`);
-      return false;
-    }
-    await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`);
+    await gh.req('DELETE', `/git/refs/heads/${scratch}`).catch(ignore(404, 422));
+    await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`, undefined, a.head);
     return true;
   }
+  await setRef(gh, ref, merge.sha);
+  await gh.req('DELETE', `/git/refs/heads/${scratch}`).catch(ignore(404, 422));
   await dispatchCi(gh, config, ref);
   log(`#${a.pr}: built ${ref} (${a.reason}), CI started`);
   return false;
@@ -102,44 +117,59 @@ async function merge(gh, config, a, log) {
     res = await gh.req('PUT', `/pulls/${a.pr}/merge`, body);
   } catch (e) {
     if (![405, 409, 422].includes(e.status)) throw e;
-    if (TRANSIENT_REFUSAL.test(e.message)) {
+    // "Not yet" first: "Base branch was modified. Review and try the merge again." mentions review.
+    if (NOT_YET.test(e.message)) {
       log(`#${a.pr}: GitHub refused the merge for now (${e.message}); trying again next run`);
+      await setStatusCheck(gh, config, a.head, { title: 'Up next: GitHub refused the merge for now, retrying', summary: e.message });
       return false;
     }
-    await dequeue(gh, config, a.pr, `GitHub refused the merge (${e.message}).`);
-    return true;
+    const known = PR_REFUSALS.find(([re]) => re.test(e.message));
+    if (known) {
+      await dequeue(gh, config, a.pr, `GitHub refused the merge: ${known[1]}`, undefined, a.head);
+      return true;
+    }
+    await pause(gh, config, 'the merge queue', `GitHub refused the merge of #${a.pr} for a reason the queue does not recognise: ${e.message}. #${a.pr} keeps its place.`);
+    log(`#${a.pr}: merge refused (${e.message}), queue paused`);
+    return false;
   }
-  await deleteTestBranch(gh, config, a.pr);
-  const landed = await gh.get(`/git/commits/${res.sha}`);
+  // Check what landed before tidying up, and pause if it can't be checked: once the PR
+  // is closed, no later run would look at it again.
+  let landed;
+  try {
+    landed = await gh.get(`/git/commits/${res.sha}`);
+  } catch (e) {
+    await pause(gh, config, 'the merge queue', `#${a.pr} merged as ${res.sha}, but the queue could not read it back to check the tree (${e.message}). Check ${config.baseBranch} before resuming.`);
+    throw e;
+  }
   if (a.expectTree && landed.tree.sha !== a.expectTree) {
     await pause(gh, config, 'the merge queue',
       `the merge of #${a.pr} (${res.sha}) does not match the tree the queue tested. Check ${config.baseBranch} before resuming.`);
     log(`#${a.pr}: merged but tree differs from the tested tree, queue paused`);
     return false;
   }
+  await deleteTestBranch(gh, config, a.pr);
+  await setStatusCheck(gh, config, a.head, { conclusion: 'success', title: `Merged as ${res.sha.slice(0, 7)}`, summary: `Merged by the queue (${a.via}).` });
   log(`#${a.pr}: merged as ${res.sha} (${a.via})`);
   return true;
 }
 
 export async function execute(gh, config, a, log) {
-  // decide() never asks for these in shadow mode; this is the backstop.
-  if (config.mode === 'shadow' && ['merge', 'dequeue', 'pause'].includes(a.type)) {
-    log(`shadow: blocked a ${a.type}${a.pr ? ` of #${a.pr}` : ''}`);
-    return false;
-  }
   switch (a.type) {
-    case 'shadow':
-      log(`shadow: #${a.pr} would ${a.would}${a.reason ? `: ${a.reason}` : ''}`);
-      return false;
     case 'idle':
       log(`idle: ${a.reason}`);
       return false;
     case 'cleanup':
       await deleteTestBranch(gh, config, a.pr);
+      await gh.req('DELETE', `/git/refs/heads/${scratchRef(config, a.pr)}`).catch(ignore(404, 422));
       log(`#${a.pr}: no longer queued, deleted its test branch`);
       return false;
     case 'dequeue':
-      await dequeue(gh, config, a.pr, a.reason, a.url);
+      // The PR list can lag a push: confirm the head really moved before removing for it.
+      if (a.testHead && (await gh.get(`/pulls/${a.pr}`)).head.sha === a.testHead) {
+        log(`#${a.pr}: PR list was behind, its head has not changed; looking again`);
+        return false;
+      }
+      await dequeue(gh, config, a.pr, a.reason, a.url, a.head);
       log(`#${a.pr}: removed from queue: ${a.reason}`);
       return true;
     case 'cancel':

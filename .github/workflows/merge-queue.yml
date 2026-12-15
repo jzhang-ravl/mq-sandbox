@@ -5,20 +5,19 @@ on:
   workflow_run:
     workflows: [CI, Merge queue trigger]
     types: [completed]
-  issue_comment:
-    types: [created]
   # Backstop only: GitHub delays or drops busy schedules, so every normal
   # step is woken by an event. Offset from the top of the hour.
   schedule:
     - cron: "4-59/10 * * * *"
   workflow_dispatch:
 permissions: {}
+# One reconcile at a time. GitHub keeps only the newest waiting run, which is fine:
+# every run reads the whole state from GitHub, so a dropped wake-up loses nothing.
 concurrency:
   group: merge-queue
   cancel-in-progress: false
 jobs:
   reconcile:
-    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/queue')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: merge-queue
@@ -38,6 +37,13 @@ jobs:
         with:
           client-id: ${{ vars.MERGE_QUEUE_CLIENT_ID }}
           private-key: ${{ secrets.MERGE_QUEUE_PRIVATE_KEY }}
+          # Only what the queue uses. workflows: merging a PR that changes .github/workflows.
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: write
+          permission-checks: write
       - run: node scripts/merge-queue/main.mjs
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

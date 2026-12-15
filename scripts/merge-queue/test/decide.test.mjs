@@ -99,6 +99,8 @@ test('author pushes during a test: removed', () => {
   const a = decide(snap({ prs: [pr(1, { headSha: 'h1-new' })], tests: { 1: testFor(1, { run: run() }) } }));
   assert.equal(a[0].type, 'dequeue');
   assert.match(a[0].reason, /new commits/);
+  assert.equal(a[0].testHead, 'h1', 'executor re-reads the PR before removing');
+  assert.equal(a[0].head, 'h1-new');
 });
 
 test('main moved during the test: test again on new main', () => {
@@ -128,9 +130,10 @@ test('red again after the re-run: removed with the run link', () => {
   assert.match(a.reason, /2 attempts/);
 });
 
-test('cancelled run counts as a failure', () => {
-  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled' }) }) } }));
+test('cancelled run is re-run in full as a GitHub or runner failure', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled', history: ['infra'] }) }) } }));
   assert.equal(a.type, 'rerun');
+  assert.equal(a.full, true);
 });
 
 test('CI that never starts: wait, dispatch again, then pause (never remove the PR)', () => {
@@ -163,8 +166,14 @@ test('half-built test branch is rebuilt, not treated as an author push', () => {
 });
 
 test('neutral and skipped checks count as passing', () => {
+  const checks = { Tests: { status: 'completed', conclusion: 'skipped' }, Lint: { status: 'completed', conclusion: 'success' } };
+  const c = { ...config, requiredChecks: ['Tests', 'Lint'] };
+  assert.equal(decide(snap({ config: c, prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'merge');
+});
+
+test('an up-to-date PR whose required checks were all skipped is tested, not merged', () => {
   const checks = { Tests: { status: 'completed', conclusion: 'skipped' } };
-  assert.equal(decide(snap({ prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'merge');
+  assert.equal(decide(snap({ prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'build');
 });
 
 test('fork PRs are refused, because queue CI could read repo secrets', () => {
@@ -184,7 +193,7 @@ test('a green queue run that skipped every required job does not merge', () => {
   const skipped = { Tests: { status: 'completed', conclusion: 'skipped' } };
   const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }), checks: skipped });
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
-  assert.equal(a.type, 'dequeue');
+  assert.equal(a.type, 'pause', 'CI config, not the PR: the PR keeps its place');
   assert.match(a.reason, /every required check was skipped/);
 });
 
@@ -312,67 +321,30 @@ test('a queued run waits for a runner without a timeout', () => {
   assert.match(a.reason, /waiting for a runner/);
 });
 
-const sh = (over = {}) => snap({ config: { ...config, mode: 'shadow' }, ...over });
-const fin = (conclusion, over = {}) => run({ status: 'completed', conclusion, ...over });
-
-test('shadow: a PR the real queue would merge straight away still gets a queue test', () => {
-  const [a] = decide(sh({ prs: [pr(1, { behindBy: 0 })] }));
-  assert.equal(a.type, 'build');
-  assert.match(a.reason, /would merge now \(up to date with main\)/);
+test('classifyAttempt: timed out runs and jobs are infra (a hung test and a stuck runner look the same)', () => {
+  assert.equal(classifyAttempt('timed_out', []), 'infra');
+  assert.equal(classifyAttempt('failure', [{ conclusion: 'timed_out', steps: [{ name: 'Run tests', conclusion: 'cancelled' }] }]), 'infra');
 });
 
-test('shadow: a passed test is recorded as a would-merge and the next PR is tested', () => {
-  const a = decide(sh({ prs: [pr(1), pr(2)], tests: { 1: testFor(1, { run: fin('success') }) } }));
-  assert.deepEqual(types(a), ['shadow', 'build']);
-  assert.equal(a[0].would, 'merge');
-  assert.equal(a[1].pr, 2);
+import { queueStatus } from '../status.mjs';
+
+test('queueStatus: position, waiting reasons and the PR being worked on', () => {
+  const s = snap({
+    prs: [pr(1), pr(2), pr(3, { checks: {} }), pr(4, { checks: { Tests: { status: 'completed', conclusion: 'failure' } } })],
+    tests: { 1: testFor(1, { run: run() }) },
+  });
+  const st = queueStatus(s, decide(s));
+  assert.deepEqual([st[1].status, st[1].title, st[1].url], ['in_progress', 'Testing with the latest main', 'run']);
+  assert.equal(st[2].title, '2nd of 4 in line');
+  assert.equal(st[3].title, "Waiting for this PR's checks (3rd of 4 in line)");
+  assert.equal(st[4].title, "Waiting: this PR's checks are failing (4th of 4 in line)");
 });
 
-test('shadow: main moving during a test does not restart it', () => {
-  const a = decide(sh({ mainSha: 'main2', prs: [pr(1)], tests: { 1: testFor(1, { run: run() }) } }));
-  assert.deepEqual(a, [{ type: 'idle', reason: 'testing #1' }]);
-});
-
-test('shadow: a finished test stays finished after main moves', () => {
-  const a = decide(sh({ mainSha: 'main2', prs: [pr(1)], tests: { 1: testFor(1, { run: fin('success') }) } }));
-  assert.deepEqual(types(a), ['shadow', 'idle']);
-  assert.equal(a[1].reason, 'every queued PR has a shadow result');
-});
-
-test('shadow: red tests are re-run once, then recorded as a would-remove', () => {
-  const first = decide(sh({ prs: [pr(1)], tests: { 1: testFor(1, { run: fin('failure', { history: ['fail'] }) }) } }));
-  assert.equal(first[0].type, 'rerun');
-  const second = decide(sh({ prs: [pr(1)], tests: { 1: testFor(1, { run: fin('failure', { attempt: 2, history: ['fail', 'fail'] }) }) } }));
-  assert.equal(second[0].type, 'shadow');
-  assert.equal(second[0].would, 'dequeue');
-});
-
-test('shadow: running out of infra retries is recorded, not a pause', () => {
-  const history = ['infra', 'infra', 'infra', 'infra'];
-  const a = decide(sh({ prs: [pr(1)], tests: { 1: testFor(1, { run: fin('failure', { attempt: 4, history }) }) } }));
-  assert.equal(a[0].type, 'shadow');
-  assert.equal(a[0].would, 'pause');
-  assert.ok(!types(a).includes('pause'));
-});
-
-test('shadow: conflicting, already-merged and fork PRs are recorded and skipped', () => {
-  const a = decide(sh({ prs: [pr(1, { mergeable: false }), pr(2, { aheadBy: 0 }), pr(3, { fromFork: true }), pr(4)] }));
-  assert.deepEqual(types(a), ['shadow', 'shadow', 'shadow', 'build']);
-  assert.equal(a[3].pr, 4);
-});
-
-test('shadow: an author push during a test is recorded, not removed, and not retested', () => {
-  const a = decide(sh({ prs: [pr(1, { headSha: 'new' })], tests: { 1: testFor(1, { run: run() }) } }));
-  assert.equal(a[0].type, 'shadow');
-  assert.ok(!types(a).includes('dequeue') && !types(a).includes('build'));
-});
-
-test('shadow: never emits merge, dequeue or pause', () => {
-  const cases = [
-    sh({ prs: [pr(1, { behindBy: 0 })] }),
-    sh({ prs: [pr(1)], tests: { 1: testFor(1, { run: fin('success'), checks: {} }) } }),
-    sh({ prs: [pr(1)], tests: { 1: testFor(1, { createdAt: ago(60) }) } }),
-    sh({ prs: [pr(1, { prCi: { base: 'main1', tree: 't', checks: green } })] }),
-  ];
-  for (const s of cases) for (const a of decide(s)) assert.ok(!['merge', 'dequeue', 'pause'].includes(a.type), JSON.stringify(a));
+test('queueStatus: paused, and PRs being removed get no queued status', () => {
+  let s = snap({ paused: true, prs: [pr(1)] });
+  assert.equal(queueStatus(s, decide(s))[1].title, 'Queue paused (1st of 1 in line)');
+  s = snap({ prs: [pr(1, { fromFork: true }), pr(2)] });
+  const st = queueStatus(s, decide(s));
+  assert.equal(st[1], undefined);
+  assert.equal(st[2].title, 'Testing with the latest main');
 });

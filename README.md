@@ -4,50 +4,58 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
 
 ## How it works
 
-- Add the `queue` label (or comment `/queue`) to a PR. The queue takes one PR at a time, oldest label first; `queue:hotfix` goes to the front but is still tested.
+- Add the `queue` label to a PR. The queue takes one PR at a time, oldest label first; `queue:hotfix` goes to the front but is still tested.
 - A PR is eligible when it is open, not a draft, from a branch in this repo, and its required checks (`requiredChecks` in `.github/merge-queue.json`) are green.
-- If the PR is already up to date with main, or its own latest CI run tested a merge with the current main (CI's `run-name` records that merge commit), it merges straight away. Otherwise the queue builds `mq/<pr>` (main plus the PR, made through the API, so the author's branch is untouched) and runs CI on it.
+- If the PR is already up to date with main (and at least one required check actually ran), or its own latest CI run tested a merge with the current main (CI's `run-name` records that merge commit), it merges straight away. Otherwise the queue builds `mq/<pr>` (main plus the PR, made through the API, so the author's branch is untouched) and runs CI on it.
 - Green: squash-merge as the App, pinned to the tested head, then check that the landed tree matches the tested tree (if not, the queue pauses itself).
-- Red because the tests failed: re-run failed jobs once, then remove the label with a comment and the run link. A conflict or new commits pushed during the test also removes the label.
+- Red because the tests failed: re-run failed jobs once, then remove the label with a comment and the run link. A conflict, new commits pushed during the test (confirmed by re-reading the PR), or a merge GitHub refuses for want of an approving review also removes the label.
 - Rule for everything else: the queue removes a PR only when the PR is certainly the cause. When GitHub could be at fault, it waits or pauses and leaves the PR as it is.
-  - Red because GitHub or the runner failed (the run never started, was cancelled, a runner was lost, a setup step such as checkout failed, or it ran past `ciTimeoutMinutes` and was cancelled): re-run the whole run, up to `infraRetries` times, without using the flake retry. After that the queue pauses itself; the PR keeps its place.
+  - Red because GitHub or the runner failed (the run never started, was cancelled or timed out, a runner was lost, a setup step such as checkout failed, or it ran past `ciTimeoutMinutes` and was cancelled): re-run the whole run, up to `infraRetries` times, without using the flake retry. After that the queue pauses itself; the PR keeps its place.
   - A run waiting for a runner never times out, and a lost CI dispatch is sent again. In a full outage the queue can't run either, so nothing changes; it carries on at the next event.
   - A PR whose own checks are red keeps its label and is skipped until they pass (like auto-merge), since an outage can turn them red too.
-  - A merge refusal that means "not yet" (a check still reporting, a merge in progress) is retried on the next run.
+  - A merge refusal that means "not yet" (main or the PR just moved, a check still reporting, GitHub still working out mergeability) is retried on the next run. A refusal the queue doesn't recognise pauses it.
+  - A green queue run where the required checks didn't report or were all skipped proves nothing: the queue pauses (usually a CI config problem) rather than removing the PR.
+  - If the queue's own runs fail 4 times in a row (a missing permission, a bad config), it pauses with the error instead of failing silently.
 - GitHub API reads are retried on 429 and 5xx. Writes are not; the next run re-reads the state and carries on.
 - If main moves during a test, the PR is tested again.
-- The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step.
+- The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step. Test merges are built on `mq/build-<pr>` and only then moved to `mq/pr-<pr>`, and a test commit counts only if its message names its own parents, so a half-built or hand-pushed branch is rebuilt, never trusted.
 
-## Commands
+## Seeing the queue
 
-| Command | Who | What |
+- Each queued PR gets a **Merge queue** check from the App, next to its CI checks: "2nd of 4 in line", "Waiting for this PR's checks (3rd of 4 in line)", "Testing with the latest main" (links to the queue CI run), "Queue paused". It ends as "Merged as abc1234" or "Removed from the merge queue". It is not a required check, so it never blocks anything.
+- Every queue run's summary in the Actions tab lists the whole queue and what happened in that run.
+- `gh pr list --label queue` lists what is queued.
+
+## Control
+
+Run **Merge queue control** from the Actions tab, or with `gh workflow run merge-queue-control.yml -f action=<action> ...`:
+
+| Action | Who | What |
 |---|---|---|
-| `/queue` | write | Add this PR to the queue |
-| `/queue status` | write | Show the queue |
-| `/queue pause <reason>`, `/queue resume` | maintain | Pause or resume (an open `queue:paused` issue is the pause) |
-| `/queue land-now #<pr> <reason>` | maintain | Merge now without a queue test; comments on the PR and runs CI on main |
+| `status` | write | Write the queue to the run summary |
+| `pause` (with `reason`), `resume` | maintain | Pause or resume. An open `queue:paused` issue is the pause; resume closes it and wakes the queue. |
+| `land-now` (with `pr` and `reason`) | maintain | Merge now without a queue test; comments on the PR and runs CI on main |
 
-Any push to main that did not come through the queue App is recorded as a warning on the audit run and a comment on its PR, and gets a CI run on main (`merge-queue-audit.yml`). Add a `Bypass-reason:` trailer to break-glass commits. No issue is opened unless something needs doing: if CI on main fails twice after a bypass or `land-now`, the queue pauses itself with a `queue:paused` issue, because every queue test would fail until main is fixed.
+Every request runs; none is dropped while the queue is busy. Closing the pause issue by hand also resumes the queue (at the next event).
+
+Any push to main that did not come through the queue App is recorded as a warning on the audit run and a comment on its PR, and gets a CI run on main (`merge-queue-audit.yml`). Add a `Bypass-reason:` trailer to break-glass commits. No issue is opened unless something needs doing: if CI on the current main fails twice after a bypass or `land-now`, the queue pauses itself (it checks on every run, not only when that CI run finishes, and doesn't pause twice for the same run) with a `queue:paused` issue, because every queue test would fail until main is fixed.
 
 The queue also pauses itself if a merged tree differs from the tested tree, if queue CI never starts, or if a test keeps failing for reasons outside the tests (runner lost, cancelled, a setup step). It never removes a PR for those.
 
 ## Files
 
 - `.github/merge-queue.json`: settings, always read from main.
-  - `mode`: one of these (anything else fails the run):
-    - `off`: does nothing.
-    - `dry-run`: logs what it would do. Builds nothing, runs no CI.
-    - `shadow`: for rollout, while people still merge by hand. Builds and tests each queued PR once on an `mq/pr-*` branch, like the real queue, but never merges, removes a label, comments or pauses. It logs what it would have done (`shadow: #12 would merge`) and moves on to the next PR. A test runs to the end even if main moves meanwhile, and a PR whose head changes after its test isn't retested. Costs one extra CI run per queued PR.
-    - `on`: the real queue. The bypass audit and the red-main pause only run in this mode, since merging by hand is normal before then.
+  - `mode`: `off`, `dry-run` (logs what it would do, builds nothing) or `on`. Anything else fails the run. The bypass audit and the red-main pause only run in `on`, since merging by hand is normal before then.
   - `requiredChecks`: check names that must pass on the PR head (matched exactly; `skipped` counts as passing).
   - `queueChecks`: check names that must pass on the queue's test run. A green run where every one of them was skipped does not count.
   - `trustPrCi`: set to `false` to always run queue CI, even when the PR's own CI already ran on the current main. Default `true`.
   - `ciDispatchInputs`: inputs sent when dispatching CI on a test branch, so optional modes can't switch tests off.
   - `flakeRetries`, `infraRetries`: re-runs allowed after a test failure, and after a GitHub or runner failure.
   - `testBranchPrefix`: test branches are `<prefix><pr>`, e.g. `mq/pr-12`, so they don't look like `<type>/<issue>` branch names.
-- `.github/workflows/merge-queue.yml`: runs the queue on CI completion, PR events (via `merge-queue-trigger.yml`), `/queue` comments and every 10 minutes. It does not use `pull_request_target`.
+- `.github/workflows/merge-queue.yml`: runs the queue on CI completion, PR events (via `merge-queue-trigger.yml`), and every 10 minutes (best effort; GitHub may skip it). The App token is scoped to the permissions the queue uses. It does not use `pull_request_target`.
+- `.github/workflows/merge-queue-control.yml`: manual control (see above).
 - `.github/workflows/merge-queue-audit.yml`: records pushes to main that bypassed the queue and runs CI on main. Uses the App token, so that CI run wakes the queue when it finishes.
 - `.github/workflows/ci.yml`: stub CI with change detection, sharded tests and a `Tests` report job; controls are documented in the file.
 - `.github/workflows/promote.yml`, `branch-status.yml`: stand-ins for a deploy pipeline on push to main and for automation that parses branch names.
-- `.github/workflows/push-check.yml`, `mq-spike.yml`: one-off checks of App behaviour.
+- `.github/workflows/push-check.yml`, `mq-spike.yml`: one-off checks of App behaviour. Sandbox only: `mq-spike.yml` can merge any PR as the App, so it must never be copied to a real repo.
 - `scripts/merge-queue/`: the queue (`decide.mjs` is the pure decision logic). Tests: `npm test`.

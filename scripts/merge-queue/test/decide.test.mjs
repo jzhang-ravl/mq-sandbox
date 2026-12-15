@@ -1,0 +1,163 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { decide } from '../decide.mjs';
+
+const config = {
+  mode: 'on',
+  baseBranch: 'main',
+  labels: { queue: 'queue', hotfix: 'queue:hotfix', paused: 'queue:paused', bypass: 'queue-bypass' },
+  requiredChecks: ['Tests'],
+  ciTimeoutMinutes: 20,
+  flakeRetries: 1,
+};
+const NOW = Date.parse('2026-12-15T12:00:00Z');
+const ago = (min) => new Date(NOW - min * 60000).toISOString();
+const green = { Tests: { status: 'completed', conclusion: 'success', url: 'u' } };
+
+const pr = (number, over = {}) => ({
+  number, title: `PR ${number}`, draft: false, labels: ['queue'], queuedAt: ago(60 - number),
+  headSha: `h${number}`, headTree: `ht${number}`, behindBy: 3, checks: green, ...over,
+});
+const testFor = (n, over = {}) => ({
+  pr: n, sha: `m${n}`, base: 'main1', head: `h${n}`, tree: `mt${n}`, createdAt: ago(2), run: null, ...over,
+});
+const run = (over = {}) => ({ id: 99, status: 'in_progress', conclusion: null, attempt: 1, url: 'run', createdAt: ago(2), startedAt: ago(2), ...over });
+const snap = (over = {}) => ({ config, now: NOW, paused: false, mainSha: 'main1', prs: [], tests: {}, ...over });
+const types = (actions) => actions.map((a) => a.type);
+
+test('empty queue is idle', () => {
+  assert.deepEqual(decide(snap()), [{ type: 'idle', reason: 'queue empty' }]);
+});
+
+test('mode off does nothing', () => {
+  assert.deepEqual(types(decide(snap({ config: { ...config, mode: 'off' }, prs: [pr(1)] }))), ['idle']);
+});
+
+test('paused queue only cleans up', () => {
+  const a = decide(snap({ paused: true, prs: [pr(1)], tests: { 7: testFor(7) } }));
+  assert.deepEqual(a, [{ type: 'cleanup', pr: 7 }, { type: 'idle', reason: 'paused' }]);
+});
+
+test('PR behind main is built and tested', () => {
+  const [a] = decide(snap({ prs: [pr(1)] }));
+  assert.equal(a.type, 'build');
+  assert.equal(a.base, 'main1');
+  assert.equal(a.head, 'h1');
+});
+
+test('PR up to date with main and green merges straight away, expecting its own tree', () => {
+  const [a] = decide(snap({ prs: [pr(1, { behindBy: 0 })] }));
+  assert.equal(a.type, 'merge');
+  assert.equal(a.expectTree, 'ht1');
+});
+
+test('oldest label goes first', () => {
+  const [a] = decide(snap({ prs: [pr(2, { queuedAt: ago(5) }), pr(1, { queuedAt: ago(1) })] }));
+  assert.equal(a.pr, 2);
+});
+
+test('hotfix jumps the line', () => {
+  const [a] = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })] }));
+  assert.equal(a.pr, 2);
+});
+
+test('hotfix does not interrupt a test in progress', () => {
+  const s = snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: testFor(1, { run: run() }) } });
+  assert.deepEqual(decide(s), [{ type: 'idle', reason: 'testing #1' }]);
+});
+
+test('drafts and unlabelled PRs are ignored', () => {
+  const s = snap({ prs: [pr(1, { draft: true }), pr(2, { labels: [] })] });
+  assert.deepEqual(decide(s), [{ type: 'idle', reason: 'queue empty' }]);
+});
+
+test('PR with pending checks waits and the next ready PR goes', () => {
+  const [a] = decide(snap({ prs: [pr(1, { checks: {} }), pr(2)] }));
+  assert.equal(a.type, 'build');
+  assert.equal(a.pr, 2);
+});
+
+test('only pending PRs means waiting', () => {
+  assert.deepEqual(decide(snap({ prs: [pr(1, { checks: {} })] })), [{ type: 'idle', reason: 'waiting for PR checks' }]);
+});
+
+test('PR with a failing required check is removed, then the next one goes', () => {
+  const failing = { Tests: { status: 'completed', conclusion: 'failure', url: 'fail-url' } };
+  const a = decide(snap({ prs: [pr(1, { checks: failing }), pr(2)] }));
+  assert.deepEqual(types(a), ['dequeue', 'build']);
+  assert.equal(a[0].url, 'fail-url');
+});
+
+test('author pushes during a test: removed', () => {
+  const a = decide(snap({ prs: [pr(1, { headSha: 'h1-new' })], tests: { 1: testFor(1, { run: run() }) } }));
+  assert.equal(a[0].type, 'dequeue');
+  assert.match(a[0].reason, /new commits/);
+});
+
+test('main moved during the test: test again on new main', () => {
+  const [a] = decide(snap({ mainSha: 'main2', prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'success' }) }) } }));
+  assert.equal(a.type, 'build');
+  assert.equal(a.base, 'main2');
+  assert.match(a.reason, /main moved/);
+});
+
+test('green queue CI merges, expecting the tested tree', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'success' }) }) } }));
+  assert.deepEqual(a, { type: 'merge', pr: 1, head: 'h1', base: 'main1', expectTree: 'mt1', via: 'queue CI passed' });
+});
+
+test('first red run is re-run once', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'failure' }) }) } }));
+  assert.deepEqual(a, { type: 'rerun', pr: 1, runId: 99 });
+});
+
+test('red again after the re-run: removed with the run link', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'failure', attempt: 2 }) });
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
+  assert.equal(a.type, 'dequeue');
+  assert.equal(a.url, 'run');
+  assert.match(a.reason, /2 attempts/);
+});
+
+test('cancelled run counts as a failure', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'cancelled' }) }) } }));
+  assert.equal(a.type, 'rerun');
+});
+
+test('waiting for CI to start, then giving up after the timeout', () => {
+  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: testFor(1) } }))[0].type, 'idle');
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { createdAt: ago(25) }) } }));
+  assert.equal(a.type, 'dequeue');
+  assert.match(a.reason, /did not start/);
+});
+
+test('CI running past the timeout is cancelled and the PR removed', () => {
+  const t = testFor(1, { run: run({ startedAt: ago(25) }) });
+  assert.deepEqual(types(decide(snap({ prs: [pr(1)], tests: { 1: t } }))), ['cancel', 'dequeue']);
+});
+
+test('timeout counts from the latest attempt, so a re-run gets its full time', () => {
+  const t = testFor(1, { run: run({ createdAt: ago(30), startedAt: ago(3), attempt: 2 }) });
+  assert.deepEqual(decide(snap({ prs: [pr(1)], tests: { 1: t } })), [{ type: 'idle', reason: 'testing #1' }]);
+});
+
+test('test branch of a PR that left the queue is cleaned up', () => {
+  const a = decide(snap({ prs: [pr(1, { behindBy: 0 })], tests: { 5: testFor(5) } }));
+  assert.deepEqual(types(a), ['cleanup', 'merge']);
+});
+
+test('half-built test branch is rebuilt, not treated as an author push', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: { pr: 1, incomplete: true } } }));
+  assert.equal(a.type, 'build');
+});
+
+test('neutral and skipped checks count as passing', () => {
+  const checks = { Tests: { status: 'completed', conclusion: 'skipped' } };
+  assert.equal(decide(snap({ prs: [pr(1, { checks, behindBy: 0 })] }))[0].type, 'merge');
+});
+
+test('fork PRs are refused, because queue CI could read repo secrets', () => {
+  const a = decide(snap({ prs: [pr(1, { fromFork: true }), pr(2)] }));
+  assert.deepEqual(types(a), ['dequeue', 'build']);
+  assert.match(a[0].reason, /forks/);
+});

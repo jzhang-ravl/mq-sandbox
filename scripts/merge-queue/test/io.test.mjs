@@ -1,0 +1,275 @@
+// Executor, command and audit tests against a fake GitHub that records calls.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execute } from '../execute.mjs';
+import { handleComment, parseCommand, parseLandNow } from '../commands.mjs';
+import { audit, bypassReason } from '../audit.mjs';
+import { GitHubError } from '../github.mjs';
+
+const config = {
+  mode: 'on',
+  baseBranch: 'main',
+  appSlug: 'mq-app',
+  labels: { queue: 'queue', hotfix: 'queue:hotfix', paused: 'queue:paused', bypass: 'queue-bypass' },
+  requiredChecks: ['Tests'],
+  ciWorkflow: 'ci.yml',
+  testBranchPrefix: 'mq/',
+  ciTimeoutMinutes: 20,
+  flakeRetries: 1,
+};
+
+// routes: { 'METHOD /path': value | (body) => value }. A thrown GitHubError simulates an API error.
+function fakeGitHub(routes = {}) {
+  const calls = [];
+  const gh = {
+    calls,
+    async req(method, path, body) {
+      calls.push({ method, path, body });
+      const key = `${method} ${path}`;
+      if (!(key in routes)) return method === 'GET' ? [] : null;
+      const r = routes[key];
+      return typeof r === 'function' ? r(body) : structuredClone(r);
+    },
+    get(path) { return this.req('GET', path); },
+    async paginate(path) { return this.req('GET', path); },
+  };
+  return gh;
+}
+const fail = (status, msg = 'nope') => () => { throw new GitHubError(status, msg, 'X', 'y'); };
+const has = (gh, method, path) => gh.calls.some((c) => c.method === method && c.path === path);
+const comments = (gh, n) => gh.calls.filter((c) => c.method === 'POST' && c.path === `/issues/${n}/comments`).map((c) => c.body.body);
+const noop = () => {};
+
+test('build: creates mq branch from main, merges the PR via the API, dispatches CI', async () => {
+  const gh = fakeGitHub({
+    'PATCH /git/refs/heads/mq/4': fail(422, 'Reference does not exist'),
+    'POST /merges': { sha: 'm4' },
+  });
+  const again = await execute(gh, config, { type: 'build', pr: 4, head: 'h4', base: 'main1', reason: 'r' }, noop);
+  assert.equal(again, false);
+  const create = gh.calls.find((c) => c.path === '/git/refs');
+  assert.deepEqual(create.body, { ref: 'refs/heads/mq/4', sha: 'main1' });
+  assert.equal(gh.calls.find((c) => c.path === '/merges').body.head, 'h4');
+  assert.deepEqual(gh.calls.at(-1), { method: 'POST', path: '/actions/workflows/ci.yml/dispatches', body: { ref: 'mq/4' } });
+});
+
+test('build: conflict removes the PR, deletes the branch, explains why, no CI', async () => {
+  const gh = fakeGitHub({ 'POST /merges': fail(409, 'Merge conflict') });
+  const again = await execute(gh, config, { type: 'build', pr: 4, head: 'h4', base: 'main1' }, noop);
+  assert.equal(again, true);
+  assert.ok(has(gh, 'DELETE', '/issues/4/labels/queue'));
+  assert.ok(has(gh, 'DELETE', '/issues/4/labels/queue%3Ahotfix'));
+  assert.ok(has(gh, 'DELETE', '/git/refs/heads/mq/4'));
+  assert.match(comments(gh, 4)[0], /conflicts with main/);
+  assert.ok(!gh.calls.some((c) => c.path.includes('dispatches')));
+});
+
+test('build: nothing to merge (204) removes the PR', async () => {
+  const gh = fakeGitHub({ 'POST /merges': null });
+  await execute(gh, config, { type: 'build', pr: 4, head: 'h4', base: 'main1' }, noop);
+  assert.match(comments(gh, 4)[0], /already on main/);
+});
+
+test('merge: main moved since the decision, so no merge call', async () => {
+  const gh = fakeGitHub({ 'GET /git/ref/heads/main': { object: { sha: 'main2' } } });
+  const again = await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1', expectTree: 't' }, noop);
+  assert.equal(again, true);
+  assert.ok(!gh.calls.some((c) => c.method === 'PUT'));
+});
+
+test('merge: squash-merges pinned to the tested head and deletes the test branch', async () => {
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'PUT /pulls/4/merge': { sha: 'new1', merged: true },
+    'GET /git/commits/new1': { tree: { sha: 't' } },
+  });
+  const again = await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1', expectTree: 't' }, noop);
+  assert.equal(again, true);
+  assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h4' });
+  assert.ok(has(gh, 'DELETE', '/git/refs/heads/mq/4'));
+  assert.ok(!has(gh, 'POST', '/issues'));
+});
+
+test('merge: landed tree differs from tested tree, so the queue pauses itself', async () => {
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'PUT /pulls/4/merge': { sha: 'new1' },
+    'GET /git/commits/new1': { tree: { sha: 'other' } },
+  });
+  const again = await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1', expectTree: 't' }, noop);
+  assert.equal(again, false);
+  const issue = gh.calls.find((c) => c.method === 'POST' && c.path === '/issues');
+  assert.deepEqual(issue.body.labels, ['queue:paused']);
+});
+
+test('merge: stale head (409) removes the PR instead of crashing', async () => {
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'PUT /pulls/4/merge': fail(409, 'Head branch was modified'),
+  });
+  assert.equal(await execute(gh, config, { type: 'merge', pr: 4, head: 'h4', base: 'main1' }, noop), true);
+  assert.match(comments(gh, 4)[0], /Head branch was modified/);
+});
+
+test('unexpected API errors are not swallowed', async () => {
+  const gh = fakeGitHub({ 'POST /merges': fail(500, 'boom') });
+  await assert.rejects(execute(gh, config, { type: 'build', pr: 4, head: 'h4', base: 'main1' }, noop), /boom/);
+});
+
+test('rerun calls rerun-failed-jobs', async () => {
+  const gh = fakeGitHub();
+  await execute(gh, config, { type: 'rerun', pr: 4, runId: 99 }, noop);
+  assert.ok(has(gh, 'POST', '/actions/runs/99/rerun-failed-jobs'));
+});
+
+test('parseCommand', () => {
+  assert.deepEqual(parseCommand('/queue'), { cmd: 'add', rest: '' });
+  assert.deepEqual(parseCommand('/queue pause CI is broken\nmore'), { cmd: 'pause', rest: 'CI is broken' });
+  assert.equal(parseCommand('please /queue this'), null);
+  assert.equal(parseCommand('/queueing'), null);
+  assert.deepEqual(parseLandNow('#12 prod is down'), { pr: 12, reason: 'prod is down' });
+  assert.equal(parseLandNow('#12'), null);
+});
+
+const commentEvent = (body, { login = 'dev', pr = true, issue = 5 } = {}) => ({
+  comment: { body, user: { login } },
+  issue: { number: issue, ...(pr ? { pull_request: {} } : {}) },
+});
+const role = (r) => ({ 'GET /collaborators/dev/permission': { role_name: r } });
+
+test('/queue on a PR adds the label for writers', async () => {
+  const gh = fakeGitHub(role('write'));
+  assert.equal(await handleComment(gh, config, commentEvent('/queue'), noop), true);
+  assert.deepEqual(gh.calls.at(-1).body, { labels: ['queue'] });
+});
+
+test('/queue is refused for readers', async () => {
+  const gh = fakeGitHub(role('read'));
+  assert.equal(await handleComment(gh, config, commentEvent('/queue'), noop), false);
+  assert.match(comments(gh, 5)[0], /needs write access/);
+  assert.ok(!has(gh, 'POST', '/issues/5/labels'));
+});
+
+test('/queue pause needs maintain and a reason', async () => {
+  let gh = fakeGitHub(role('write'));
+  await handleComment(gh, config, commentEvent('/queue pause x'), noop);
+  assert.match(comments(gh, 5)[0], /needs maintain/);
+
+  gh = fakeGitHub(role('maintain'));
+  await handleComment(gh, config, commentEvent('/queue pause'), noop);
+  assert.match(comments(gh, 5)[0], /Usage/);
+
+  gh = fakeGitHub(role('admin'));
+  await handleComment(gh, config, commentEvent('/queue pause deploy freeze'), noop);
+  const issue = gh.calls.find((c) => c.path === '/issues');
+  assert.match(issue.body.body, /@dev: deploy freeze/);
+});
+
+test('/queue resume closes pause issues', async () => {
+  const gh = fakeGitHub({ ...role('maintain'), 'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }] });
+  assert.equal(await handleComment(gh, config, commentEvent('/queue resume'), noop), true);
+  assert.ok(gh.calls.some((c) => c.method === 'PATCH' && c.path === '/issues/9' && c.body.state === 'closed'));
+});
+
+test('/queue land-now merges without a test and opens a bypass issue', async () => {
+  const gh = fakeGitHub({
+    ...role('maintain'),
+    'GET /pulls/12': { state: 'open', head: { sha: 'h12' } },
+    'PUT /pulls/12/merge': { sha: 'n12' },
+  });
+  await handleComment(gh, config, commentEvent('/queue land-now #12 prod down'), noop);
+  assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h12' });
+  const issue = gh.calls.find((c) => c.method === 'POST' && c.path === '/issues');
+  assert.deepEqual(issue.body.labels, ['queue-bypass']);
+  assert.match(comments(gh, 12)[0], /Reason: prod down/);
+});
+
+test('/queue land-now in dry-run only says what it would do', async () => {
+  const gh = fakeGitHub({ ...role('maintain'), 'GET /pulls/12': { state: 'open', head: { sha: 'h12' } } });
+  await handleComment(gh, { ...config, mode: 'dry-run' }, commentEvent('/queue land-now #12 x'), noop);
+  assert.ok(!gh.calls.some((c) => c.method === 'PUT'));
+  assert.match(comments(gh, 5)[0], /would land/);
+});
+
+test('unknown command replies with help', async () => {
+  const gh = fakeGitHub();
+  await handleComment(gh, config, commentEvent('/queue frobnicate'), noop);
+  assert.match(comments(gh, 5)[0], /Merge queue commands/);
+});
+
+test('audit: queue merges pass, other pushes open a bypass issue and run CI', async () => {
+  const event = {
+    after: 'abcdef1234',
+    pusher: { name: 'admin1' },
+    commits: [
+      { id: 'aaa1111', message: 'Feature (#3)' },
+      { id: 'bbb2222', message: 'Hotfix\n\nBypass-reason: prod down' },
+    ],
+  };
+  const gh = fakeGitHub({
+    'GET /commits/aaa1111/pulls': [{ number: 3, merged_at: 'x', merged_by: { login: 'mq-app[bot]' } }],
+    'GET /commits/bbb2222/pulls': [{ number: 4, merged_at: 'x', merged_by: { login: 'admin1' } }],
+  });
+  const flagged = await audit(gh, config, event, 'admin1');
+  assert.deepEqual(flagged.map((c) => c.id), ['bbb2222']);
+  const issue = gh.calls.find((c) => c.path === '/issues');
+  assert.match(issue.body.body, /Bypass-reason: prod down/);
+  assert.ok(has(gh, 'POST', '/actions/workflows/ci.yml/dispatches'));
+});
+
+test('audit: all-queue pushes do nothing', async () => {
+  const gh = fakeGitHub({ 'GET /commits/a/pulls': [{ merged_at: 'x', merged_by: { login: 'mq-app[bot]' } }] });
+  assert.deepEqual(await audit(gh, config, { after: 'a', commits: [{ id: 'a', message: 'm' }] }), []);
+  assert.ok(!has(gh, 'POST', '/issues'));
+});
+
+test('bypassReason', () => {
+  assert.equal(bypassReason('x\n\nbypass-reason:  outage '), 'outage');
+  assert.equal(bypassReason('x'), null);
+});
+
+test('snapshot reads PRs, checks, labels and test branches from the API', async () => {
+  const { snapshot } = await import('../snapshot.mjs');
+  const repo = { full_name: 'o/r' };
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'GET /pulls?state=open&base=main&per_page=100': [
+      { number: 4, title: 'Four', draft: false, created_at: '2026-12-01T00:00:00Z', labels: [{ name: 'queue' }],
+        head: { sha: 'h4', repo }, base: { repo } },
+      { number: 6, title: 'Six', draft: false, created_at: '2026-12-01T00:00:00Z', labels: [{ name: 'bug' }],
+        head: { sha: 'h6', repo }, base: { repo } },
+    ],
+    'GET /issues/4/events?per_page=100': [
+      { event: 'labeled', label: { name: 'queue' }, created_at: '2026-12-02T00:00:00Z' },
+      { event: 'labeled', label: { name: 'queue' }, created_at: '2026-12-03T00:00:00Z' },
+    ],
+    'GET /commits/h4/check-runs?per_page=100': [
+      { id: 1, name: 'Tests', status: 'completed', conclusion: 'failure', html_url: 'old' },
+      { id: 2, name: 'Tests', status: 'completed', conclusion: 'success', html_url: 'new' },
+    ],
+    'GET /compare/main1...h4': { behind_by: 2 },
+    'GET /git/commits/h4': { tree: { sha: 'ht4' } },
+    'GET /git/matching-refs/heads/mq/': [
+      { ref: 'refs/heads/mq/4', object: { sha: 'm4' } },
+      { ref: 'refs/heads/mq/junk', object: { sha: 'x' } },
+    ],
+    'GET /git/commits/m4': { sha: 'm4', tree: { sha: 'mt4' }, parents: [{ sha: 'main1' }, { sha: 'h4' }],
+      committer: { date: '2026-12-03T01:00:00Z' } },
+    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&head_sha=m4&per_page=5': { workflow_runs: [
+      { id: 77, status: 'completed', conclusion: 'success', run_attempt: 1, html_url: 'r77',
+        created_at: 'c', run_started_at: 's' },
+    ] },
+  });
+  const s = await snapshot(gh, config, 123);
+  assert.equal(s.mainSha, 'main1');
+  assert.equal(s.paused, false);
+  assert.equal(s.prs.length, 1);
+  assert.deepEqual(s.prs[0], {
+    number: 4, title: 'Four', draft: false, fromFork: false, labels: ['queue'], queuedAt: '2026-12-03T00:00:00Z',
+    headSha: 'h4', headTree: 'ht4', behindBy: 2, checks: { Tests: { status: 'completed', conclusion: 'success', url: 'new' } },
+  });
+  assert.deepEqual(Object.keys(s.tests), ['4']);
+  assert.equal(s.tests[4].base, 'main1');
+  assert.equal(s.tests[4].head, 'h4');
+  assert.equal(s.tests[4].run.id, 77);
+});

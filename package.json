@@ -1,0 +1,8 @@
+{
+  "name": "mq-sandbox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test scripts/merge-queue/test/*.test.mjs"
+  }
+}

@@ -1,0 +1,22 @@
+name: Merge queue audit
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  issues: write
+  actions: write
+  pull-requests: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/merge-queue.json
+            scripts/merge-queue
+      - run: node scripts/merge-queue/audit.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}

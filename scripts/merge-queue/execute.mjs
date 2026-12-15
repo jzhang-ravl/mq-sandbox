@@ -1,0 +1,124 @@
+// Carries out decide()'s actions. Each returns true when the repo changed in a
+// way that means the queue should look again in the same run.
+import { mainSha, testRef } from './snapshot.mjs';
+
+const ignore = (...statuses) => (e) => {
+  if (!statuses.includes(e.status)) throw e;
+};
+
+export async function comment(gh, issue, body) {
+  await gh.req('POST', `/issues/${issue}/comments`, { body });
+}
+
+export async function deleteTestBranch(gh, config, pr) {
+  await gh.req('DELETE', `/git/refs/heads/${testRef(config, pr)}`).catch(ignore(404, 422));
+}
+
+export async function removeLabels(gh, config, pr) {
+  for (const label of [config.labels.queue, config.labels.hotfix]) {
+    await gh.req('DELETE', `/issues/${pr}/labels/${encodeURIComponent(label)}`).catch(ignore(404));
+  }
+}
+
+export async function dequeue(gh, config, pr, reason, url) {
+  await removeLabels(gh, config, pr);
+  await deleteTestBranch(gh, config, pr);
+  await comment(gh, pr, `Removed from the merge queue: ${reason}${url ? `\n\nRun: ${url}` : ''}`);
+}
+
+export async function pause(gh, config, by, reason) {
+  await gh.req('POST', '/issues', {
+    title: 'Merge queue paused',
+    body: `Paused by ${by}: ${reason}\n\nResume with \`/queue resume\` once it is safe.`,
+    labels: [config.labels.paused],
+  });
+}
+
+async function setRef(gh, ref, sha) {
+  try {
+    await gh.req('PATCH', `/git/refs/heads/${ref}`, { sha, force: true });
+  } catch (e) {
+    if (e.status !== 422) throw e;
+    await gh.req('POST', '/git/refs', { ref: `refs/heads/${ref}`, sha });
+  }
+}
+
+// Builds mq/<pr> = main + PR as a GitHub-made merge commit (parents: main, PR head),
+// then starts CI on it. No PR code runs here and the author's branch is untouched.
+async function build(gh, config, a, log) {
+  const ref = testRef(config, a.pr);
+  await setRef(gh, ref, a.base);
+  let merge;
+  try {
+    merge = await gh.req('POST', '/merges', {
+      base: ref,
+      head: a.head,
+      commit_message: `mq: test #${a.pr} on ${config.baseBranch}\n\nbase ${a.base}\nhead ${a.head}`,
+    });
+  } catch (e) {
+    if (e.status !== 409) throw e;
+    await dequeue(gh, config, a.pr, `it conflicts with ${config.baseBranch}. Update your branch, then add the label again.`);
+    return true;
+  }
+  if (!merge) {
+    await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`);
+    return true;
+  }
+  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref });
+  log(`#${a.pr}: built ${ref} (${a.reason}), CI started`);
+  return false;
+}
+
+async function merge(gh, config, a, log) {
+  if ((await mainSha(gh, config)) !== a.base) {
+    log(`#${a.pr}: ${config.baseBranch} moved before merging, looking again`);
+    return true;
+  }
+  let res;
+  try {
+    res = await gh.req('PUT', `/pulls/${a.pr}/merge`, { merge_method: 'squash', sha: a.head });
+  } catch (e) {
+    if (![405, 409, 422].includes(e.status)) throw e;
+    await dequeue(gh, config, a.pr, `GitHub refused the merge (${e.message}).`);
+    return true;
+  }
+  await deleteTestBranch(gh, config, a.pr);
+  const landed = await gh.get(`/git/commits/${res.sha}`);
+  if (a.expectTree && landed.tree.sha !== a.expectTree) {
+    await pause(gh, config, 'the merge queue',
+      `the merge of #${a.pr} (${res.sha}) does not match the tree the queue tested. Check ${config.baseBranch} before resuming.`);
+    log(`#${a.pr}: merged but tree differs from the tested tree, queue paused`);
+    return false;
+  }
+  log(`#${a.pr}: merged as ${res.sha} (${a.via})`);
+  return true;
+}
+
+export async function execute(gh, config, a, log) {
+  switch (a.type) {
+    case 'idle':
+      log(`idle: ${a.reason}`);
+      return false;
+    case 'cleanup':
+      await deleteTestBranch(gh, config, a.pr);
+      log(`#${a.pr}: no longer queued, deleted its test branch`);
+      return false;
+    case 'dequeue':
+      await dequeue(gh, config, a.pr, a.reason, a.url);
+      log(`#${a.pr}: removed from queue: ${a.reason}`);
+      return true;
+    case 'cancel':
+      await gh.req('POST', `/actions/runs/${a.runId}/cancel`).catch(ignore(409));
+      return false;
+    case 'rerun':
+      await gh.req('POST', `/actions/runs/${a.runId}/rerun-failed-jobs`);
+      log(`#${a.pr}: queue CI failed, re-running failed jobs once`);
+      return false;
+    case 'build':
+      return build(gh, config, a, log);
+    case 'merge':
+      return merge(gh, config, a, log);
+    default:
+      throw new Error(`unknown action ${a.type}`);
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "mode": "on",
+  "baseBranch": "main",
+  "appSlug": "jz-mq-sandbox",
+  "labels": {
+    "queue": "queue",
+    "hotfix": "queue:hotfix",
+    "paused": "queue:paused",
+    "bypass": "queue-bypass"
+  },
+  "requiredChecks": ["Tests"],
+  "ciWorkflow": "ci.yml",
+  "testBranchPrefix": "mq/",
+  "ciTimeoutMinutes": 20,
+  "flakeRetries": 1,
+  "maxStepsPerRun": 5
+}

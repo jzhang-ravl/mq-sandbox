@@ -1,0 +1,120 @@
+// Pure decision logic. Given a snapshot of the repo, return the next actions.
+// The queue keeps no state of its own: everything is read back from GitHub
+// (labels, the mq/<pr> branch and its parents, CI runs on that branch).
+//
+// Snapshot shape:
+//   config, now (ms), paused (bool), mainSha
+//   prs:   [{ number, title, draft, fromFork, labels, queuedAt, headSha, headTree, behindBy,
+//             checks: { <name>: { status, conclusion, url } } }]
+//   tests: { <pr>: { pr, sha, base, head, tree, createdAt, incomplete,
+//                    run: { id, status, conclusion, attempt, url, createdAt, startedAt } | null } }
+
+const PASSING = new Set(['success', 'neutral', 'skipped']);
+
+export function checkState(pr, required) {
+  let pending = false;
+  for (const name of required) {
+    const c = pr.checks[name];
+    if (!c || c.status !== 'completed') { pending = true; continue; }
+    if (!PASSING.has(c.conclusion)) return { state: 'fail', name, url: c.url };
+  }
+  return { state: pending ? 'pending' : 'pass' };
+}
+
+export function queueOrder(prs, config) {
+  const { queue, hotfix } = config.labels;
+  return prs
+    .filter((p) => !p.draft && (p.labels.includes(queue) || p.labels.includes(hotfix)))
+    .map((p) => ({ ...p, hotfix: p.labels.includes(hotfix) }))
+    .sort((a, b) => (b.hotfix - a.hotfix) || a.queuedAt.localeCompare(b.queuedAt) || a.number - b.number);
+}
+
+const dequeue = (pr, reason, url) => ({ type: 'dequeue', pr: pr.number, reason, url });
+
+export function decide(s) {
+  const { config } = s;
+  if (config.mode === 'off') return [{ type: 'idle', reason: 'mode is off' }];
+
+  const queue = queueOrder(s.prs, config);
+  const queued = new Set(queue.map((p) => p.number));
+  const actions = Object.values(s.tests)
+    .filter((t) => !queued.has(t.pr))
+    .map((t) => ({ type: 'cleanup', pr: t.pr }));
+
+  if (s.paused) return [...actions, { type: 'idle', reason: 'paused' }];
+
+  const testOf = (pr) => {
+    const t = s.tests[pr.number];
+    return t && !t.incomplete ? t : undefined;
+  };
+
+  // A PR whose queue CI is running keeps its turn, even if a hotfix arrives.
+  const inFlight = queue.find((p) => testOf(p)?.run?.status && testOf(p).run.status !== 'completed');
+
+  for (const pr of inFlight ? [inFlight] : queue) {
+    const test = testOf(pr);
+    if (pr.fromFork) {
+      // Queue CI runs via workflow_dispatch, which can read repo secrets. Fork code must not.
+      actions.push(dequeue(pr, 'the queue only takes PRs from branches in this repository, not forks.'));
+      continue;
+    }
+    if (test && test.head !== pr.headSha) {
+      actions.push(dequeue(pr, 'new commits were pushed while the queue was testing this PR. Add the label again when it is ready.'));
+      continue;
+    }
+    const checks = checkState(pr, config.requiredChecks);
+    if (checks.state === 'fail') {
+      actions.push(dequeue(pr, `the required check "${checks.name}" failed on this PR.`, checks.url));
+      continue;
+    }
+    if (checks.state === 'pending') continue;
+    actions.push(...nextStep(pr, test, s));
+    return actions;
+  }
+
+  actions.push({ type: 'idle', reason: queue.length ? 'waiting for PR checks' : 'queue empty' });
+  return actions;
+}
+
+function nextStep(pr, test, s) {
+  const { config, mainSha, now } = s;
+  const n = pr.number;
+
+  if (!test) {
+    // Already up to date with main and green: its own CI tested exactly what will land.
+    if (pr.behindBy === 0) {
+      return [{ type: 'merge', pr: n, head: pr.headSha, base: mainSha, expectTree: pr.headTree, via: 'up to date with main' }];
+    }
+    return [{ type: 'build', pr: n, head: pr.headSha, base: mainSha, reason: 'test on current main' }];
+  }
+
+  if (test.base !== mainSha) {
+    return [{ type: 'build', pr: n, head: pr.headSha, base: mainSha, reason: 'main moved during the test' }];
+  }
+
+  const run = test.run;
+  const minutes = (since) => (now - Date.parse(since)) / 60000;
+
+  if (!run) {
+    return minutes(test.createdAt) > config.ciTimeoutMinutes
+      ? [dequeue(pr, `queue CI did not start within ${config.ciTimeoutMinutes} minutes.`)]
+      : [{ type: 'idle', reason: `waiting for queue CI to start for #${n}` }];
+  }
+
+  if (run.status !== 'completed') {
+    return minutes(run.startedAt ?? run.createdAt) > config.ciTimeoutMinutes
+      ? [{ type: 'cancel', runId: run.id }, dequeue(pr, `queue CI took longer than ${config.ciTimeoutMinutes} minutes.`, run.url)]
+      : [{ type: 'idle', reason: `testing #${n}` }];
+  }
+
+  if (run.conclusion === 'success') {
+    return [{ type: 'merge', pr: n, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
+  }
+
+  if (run.attempt <= config.flakeRetries) {
+    return [{ type: 'rerun', pr: n, runId: run.id }];
+  }
+
+  const times = run.attempt > 1 ? ` (${run.attempt} attempts)` : '';
+  return [dequeue(pr, `queue CI failed on main plus this PR${times}.`, run.url)];
+}

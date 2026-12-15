@@ -1,0 +1,67 @@
+name: mq-spike
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number
+        required: true
+      action:
+        type: choice
+        options: [merge, test-branch, test-branch-api]
+        default: merge
+permissions: {}
+concurrency: mq-spike
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: merge-queue
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_PRIVATE_KEY }}
+      - if: inputs.action == 'merge'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          sha=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" \
+            -f merge_method=squash -f sha="$sha"
+      # Builds mq/<pr> with git in the runner (unsigned commit).
+      - if: inputs.action == 'test-branch'
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+      - if: inputs.action == 'test-branch'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ inputs.pr }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          git config user.name "$BOT"
+          git config user.email "$BOT@users.noreply.github.com"
+          git fetch origin "pull/$PR/head"
+          git switch -c "mq/$PR"
+          git merge --squash FETCH_HEAD
+          git commit -m "mq: test #$PR on main"
+          git push --force origin "mq/$PR"
+          gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "mq/$PR"
+      # Builds mq/<pr> through the API, the way the queue does (GitHub-made commit).
+      - if: inputs.action == 'test-branch-api'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          r="repos/$GITHUB_REPOSITORY"
+          main=$(gh api "$r/git/ref/heads/main" -q .object.sha)
+          head=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)
+          gh api -X PATCH "$r/git/refs/heads/mq/$PR" -f sha="$main" -F force=true >/dev/null 2>&1 \
+            || gh api -X POST "$r/git/refs" -f ref="refs/heads/mq/$PR" -f sha="$main" >/dev/null
+          gh api -X POST "$r/merges" -f base="mq/$PR" -f head="$head" -f commit_message="mq: test #$PR" \
+            -q '"merge commit: " + .sha + " verified: " + (.commit.verification.verified|tostring)'
+          gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "mq/$PR"

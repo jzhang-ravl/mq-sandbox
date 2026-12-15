@@ -65,7 +65,7 @@ Sandbox only, never copy: `mq-spike.yml`, `push-check.yml`. The stub `ci.yml`, `
 4. Before switching on:
    - Dispatch the real CI on a throwaway `mq/pr-0` branch and confirm every queue check runs.
    - Confirm `requiredChecks` matches branch protection exactly.
-   - Confirm the App isn't on any reviews bypass list.
+   - If reviews are required, confirm the App isn't on their bypass list.
 5. Switch day, all at once: set `mode: on`, turn off "require branches to be up to date", and turn on both rulesets.
 6. Rollback: pause, land-now a PR setting `mode: off`, turn "up to date" back on, and turn the rulesets off.
 

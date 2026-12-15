@@ -348,3 +348,7 @@ test('queueStatus: paused, and PRs being removed get no queued status', () => {
   assert.equal(st[1], undefined);
   assert.equal(st[2].title, 'Testing with the latest main');
 });
+
+test('classifyAttempt: a failed run with no failed job (only cancelled) is infra', () => {
+  assert.equal(classifyAttempt('failure', [{ conclusion: 'cancelled', steps: [] }, { conclusion: 'success', steps: [] }]), 'infra');
+});

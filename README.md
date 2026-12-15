@@ -13,12 +13,12 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
   - Red because GitHub or the runner failed (the run never started, was cancelled or timed out, a runner was lost, a setup step such as checkout failed, or it ran past `ciTimeoutMinutes` and was cancelled): re-run the whole run, up to `infraRetries` times, without using the flake retry. After that the queue pauses itself; the PR keeps its place.
   - A run waiting for a runner never times out, and a lost CI dispatch is sent again. In a full outage the queue can't run either, so nothing changes; it carries on at the next event.
   - A PR whose own checks are red keeps its label and is skipped until they pass (like auto-merge), since an outage can turn them red too.
-  - A merge refusal that means "not yet" (main or the PR just moved, a check still reporting, GitHub still working out mergeability) is retried on the next run. A refusal the queue doesn't recognise pauses it.
+  - A merge refusal that means "not yet" (main or the PR just moved, a check still reporting, GitHub still working out mergeability) is retried on the next run, for up to `refusalMinutes` (default: `ciTimeoutMinutes`); after that, or for a refusal the queue doesn't recognise, it pauses.
   - A green queue run where the required checks didn't report or were all skipped proves nothing: the queue pauses (usually a CI config problem) rather than removing the PR.
-  - If the queue's own runs fail 4 times in a row (a missing permission, a bad config), it pauses with the error instead of failing silently.
+  - If the queue's own runs on main fail 4 times in a row over at least 20 minutes (a missing permission, a bug), it pauses with the error instead of failing silently. It can't catch failures before its script starts (an unreadable config, the token step): watch for failed Merge queue runs.
 - GitHub API reads are retried on 429 and 5xx. Writes are not; the next run re-reads the state and carries on.
 - If main moves during a test, the PR is tested again.
-- The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step. Test merges are built on `mq/build-<pr>` and only then moved to `mq/pr-<pr>`, and a test commit counts only if its message names its own parents, so a half-built or hand-pushed branch is rebuilt, never trusted.
+- The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step. Test merges are built on `mq/build-<pr>` and only then moved to `mq/pr-<pr>`, and a test commit counts only if its message names its own parents, so a half-built branch is rebuilt. A hand-pushed commit with the right message would still be tested and trusted, so in a real repo a ruleset should let only the App write `mq/*`.
 
 ## Seeing the queue
 

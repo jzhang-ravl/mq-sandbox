@@ -6,7 +6,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { github } from './github.mjs';
 import { isPaused, mainSha } from './snapshot.mjs';
-import { pause } from './execute.mjs';
+import { pause, rerunRun as rerun } from './execute.mjs';
 import { classifyAttempt } from './decide.mjs';
 import { loadConfig } from './config.mjs';
 
@@ -78,10 +78,6 @@ export async function checkMain(gh, config, log = console.log) {
   return checkMainRun(gh, config, run, log, sha);
 }
 
-// A re-run asked for by an earlier queue run may not show yet: GitHub then refuses a second one.
-const rerun = (gh, path) => gh.req('POST', path).catch((e) => {
-  if (![403, 409].includes(e.status)) throw e;
-});
 
 export async function checkMainRun(gh, config, run, log = console.log, sha = null) {
   if (!run || run.head_branch !== config.baseBranch || run.event !== 'workflow_dispatch') return null;

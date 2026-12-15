@@ -20,9 +20,9 @@ export const queueChecksOf = (config) => config.queueChecks ?? config.requiredCh
 export const STATUS_CHECK = 'Merge queue';
 
 // The queue's own status check on a PR head (made by the App), if any.
-function ownCheck(runs, config) {
+export function ownCheck(runs, config) {
   const mine = runs.filter((r) => r.name === STATUS_CHECK && r.app?.slug === config.appSlug).sort((a, b) => b.id - a.id)[0];
-  return mine ? { id: mine.id, status: mine.status, conclusion: mine.conclusion, title: mine.output?.title ?? null } : null;
+  return mine ? { id: mine.id, status: mine.status, conclusion: mine.conclusion, title: mine.output?.title ?? null, summary: mine.output?.summary ?? null } : null;
 }
 
 // Latest check run per name, matched exactly (so "Tests" never matches "Tests Shard 1").

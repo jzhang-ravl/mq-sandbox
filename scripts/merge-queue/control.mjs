@@ -8,7 +8,7 @@ import { github } from './github.mjs';
 import { loadConfig } from './config.mjs';
 import { isPaused, snapshot } from './snapshot.mjs';
 import { comment, deleteTestBranch, pause, removeLabels } from './execute.mjs';
-import { statusText } from './status.mjs';
+import { setStatusCheck, statusText } from './status.mjs';
 
 const RANK = { none: 0, read: 1, triage: 2, write: 3, maintain: 4, admin: 5 };
 const NEEDS = { status: 'write', pause: 'maintain', resume: 'maintain', 'land-now': 'maintain' };
@@ -35,6 +35,7 @@ async function landNow(gh, config, number, user, reason, log) {
     throw e;
   });
   if (!pr || pr.state !== 'open') throw new ControlError(`#${number} is not an open PR.`);
+  if (pr.base?.ref !== config.baseBranch) throw new ControlError(`#${number} targets ${pr.base?.ref}, not ${config.baseBranch}.`);
   if (config.mode !== 'on') {
     log(`mode is ${config.mode}: would land #${number} now without a queue test`);
     return;
@@ -53,6 +54,7 @@ async function landNow(gh, config, number, user, reason, log) {
     '', `Reason: ${reason}`, '', `Commit: ${res.sha}`, '',
     `CI was started on ${config.baseBranch}. If it fails, the queue pauses itself until ${config.baseBranch} is fixed.`,
   ].join('\n'));
+  await setStatusCheck(gh, config, pr.head.sha, { conclusion: 'success', title: `Landed without a queue test as ${res.sha.slice(0, 7)}`, summary: `land-now by @${user}: ${reason}` }, log);
   log(`landed #${number} as ${res.sha}`);
 }
 
@@ -88,8 +90,9 @@ export async function control(gh, config, { action, pr, reason, actor }, log = c
       return;
     }
     case 'land-now': {
-      const number = Number(String(pr ?? '').replace(/^#/, ''));
-      if (!Number.isInteger(number) || number <= 0) throw new ControlError('land-now needs a PR number.');
+      const m = /^#?(\d+)$/.exec(String(pr ?? '').trim());
+      if (!m || Number(m[1]) <= 0) throw new ControlError('land-now needs a PR number, like 12 or #12.');
+      const number = Number(m[1]);
       if (!reason) throw new ControlError('land-now needs a reason.');
       await landNow(gh, config, number, actor, reason, log);
     }

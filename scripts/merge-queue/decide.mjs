@@ -56,6 +56,8 @@ export function classifyAttempt(conclusion, jobs) {
   // A job past its timeout could be a hung test or a stuck runner: not certainly the PR's fault.
   if (jobs.some((j) => j.conclusion === 'timed_out')) return 'infra';
   const failed = jobs.filter((j) => j.conclusion === 'failure');
+  // A failed run with no failed job (only cancelled or timed-out ones) never got to fail a test.
+  if (!failed.length) return 'infra';
   const infra = failed.some((j) => {
     const bad = (j.steps ?? []).filter((st) => st.conclusion === 'failure');
     return bad.length === 0 || bad.every((st) => SETUP_STEP.test(st.name));

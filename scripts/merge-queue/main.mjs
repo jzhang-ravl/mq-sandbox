@@ -31,9 +31,9 @@ async function reconcile(overrides = {}) {
       for (const a of actions) log(`dry-run: would ${JSON.stringify(a)}`);
       return;
     }
-    await syncStatusChecks(gh, config, queueStatus(last, actions), log);
+    const checks = config.mode === 'on' ? await syncStatusChecks(gh, config, queueStatus(last, actions), log) : {};
     let again = false;
-    for (const a of actions) again = (await execute(gh, config, a, log)) || again;
+    for (const a of actions) again = (await execute(gh, config, { ...a, statusCheck: checks[a.pr] }, log)) || again;
     if (!again) return;
   }
   log(`stopped after ${config.maxStepsPerRun} steps; the next trigger continues`);

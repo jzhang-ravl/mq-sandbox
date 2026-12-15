@@ -1,7 +1,7 @@
 // The "Merge queue" check on each queued PR, and the text form of the whole queue.
 // Status writes are for people only: a failed write is logged, never fatal.
 import { checkState, decide, queueOrder } from './decide.mjs';
-import { STATUS_CHECK } from './snapshot.mjs';
+import { STATUS_CHECK, ownCheck } from './snapshot.mjs';
 
 function ordinal(n) {
   const s = ['th', 'st', 'nd', 'rd'];
@@ -45,7 +45,15 @@ export function queueStatus(s, actions) {
 const SUMMARY = 'The merge queue tests each PR on top of the latest main, one at a time, oldest label first. '
   + 'Remove the label to leave the queue. Each queue run\'s summary in the Actions tab lists the whole queue.';
 
-// Creates or updates the PR's "Merge queue" check. `current` is the existing one, if known.
+// The queue's open or latest "Merge queue" check on a commit, read fresh.
+export async function findStatusCheck(gh, config, sha) {
+  const { check_runs: runs = [] } = await gh.get(`/commits/${sha}/check-runs?check_name=${encodeURIComponent(STATUS_CHECK)}&filter=latest`);
+  return ownCheck(runs, config);
+}
+
+// Creates or updates the PR's "Merge queue" check. `current` is the existing one, if known;
+// without it the check is looked up, so an open one is updated rather than left behind.
+// Returns the check as it now stands, or null if the write failed.
 export async function setStatusCheck(gh, config, sha, { status, conclusion, title, summary, url, current }, log = console.log) {
   const body = {
     status: conclusion ? 'completed' : status,
@@ -54,27 +62,35 @@ export async function setStatusCheck(gh, config, sha, { status, conclusion, titl
     ...(url ? { details_url: url } : {}),
   };
   try {
+    current ??= await findStatusCheck(gh, config, sha);
     // A completed check is not reopened: a new one replaces it.
-    if (current && current.status !== 'completed') await gh.req('PATCH', `/check-runs/${current.id}`, body);
-    else await gh.req('POST', '/check-runs', { name: STATUS_CHECK, head_sha: sha, ...body });
+    const res = current && current.status !== 'completed'
+      ? await gh.req('PATCH', `/check-runs/${current.id}`, body)
+      : await gh.req('POST', '/check-runs', { name: STATUS_CHECK, head_sha: sha, ...body });
+    return { id: res?.id ?? current?.id, status: body.status, conclusion, title, summary: body.output.summary };
   } catch (e) {
     log(`could not update the ${STATUS_CHECK} check on ${sha.slice(0, 7)}: ${e.message}`);
+    return null;
   }
 }
 
+// Returns each PR's check as it now stands, so later writes in the same run update it.
 export async function syncStatusChecks(gh, config, statuses, log) {
-  for (const d of Object.values(statuses)) {
+  const now = {};
+  for (const [pr, d] of Object.entries(statuses)) {
+    now[pr] = d.current;
     if (d.current && d.current.title === d.title && d.current.status === d.status) continue;
-    await setStatusCheck(gh, config, d.sha, d, log);
+    // Fresh PRs (no check yet) need no lookup; existing ones were read by the snapshot.
+    now[pr] = (await setStatusCheck(gh, config, d.sha, { ...d, current: d.current ?? false }, log)) ?? d.current;
   }
+  return now;
 }
 
 // PRs that just left the queue by hand (label removed) still show their last state; close it.
 export async function clearStatusChecks(gh, config, pulls, queuedNumbers, log) {
   for (const p of pulls) {
     if (queuedNumbers.has(p.number) || !p.head?.sha) continue;
-    const { check_runs: runs = [] } = await gh.get(`/commits/${p.head.sha}/check-runs?check_name=${encodeURIComponent(STATUS_CHECK)}&filter=latest`);
-    const mine = runs.filter((r) => r.app?.slug === config.appSlug).sort((a, b) => b.id - a.id)[0];
+    const mine = await findStatusCheck(gh, config, p.head.sha);
     if (!mine || mine.status === 'completed') continue;
     await setStatusCheck(gh, config, p.head.sha, { conclusion: 'neutral', title: 'Not in the merge queue', current: mine }, log);
   }

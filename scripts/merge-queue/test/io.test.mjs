@@ -197,30 +197,27 @@ test('unknown command replies with help', async () => {
   assert.match(comments(gh, 5)[0], /Merge queue commands/);
 });
 
-test('audit: queue merges pass, other pushes open a bypass issue and run CI', async () => {
+test('audit: pushes by someone other than the App open a bypass issue and run CI', async () => {
   const event = {
     after: 'abcdef1234',
     pusher: { name: 'admin1' },
-    commits: [
-      { id: 'aaa1111', message: 'Feature (#3)' },
-      { id: 'bbb2222', message: 'Hotfix\n\nBypass-reason: prod down' },
-    ],
+    commits: [{ id: 'bbb2222', message: 'Hotfix (#4)\n\nBypass-reason: prod down' }],
   };
-  const gh = fakeGitHub({
-    'GET /commits/aaa1111/pulls': [{ number: 3, merged_at: 'x', merged_by: { login: 'mq-app[bot]' } }],
-    'GET /commits/bbb2222/pulls': [{ number: 4, merged_at: 'x', merged_by: { login: 'admin1' } }],
-  });
+  // Real API shape: no merged_by on this endpoint.
+  const gh = fakeGitHub({ 'GET /commits/bbb2222/pulls': [{ number: 4, merged_at: 'x', merge_commit_sha: 'bbb2222' }] });
   const flagged = await audit(gh, config, event, 'admin1');
-  assert.deepEqual(flagged.map((c) => c.id), ['bbb2222']);
+  assert.deepEqual(flagged.map((c) => c.pr), [4]);
   const issue = gh.calls.find((c) => c.path === '/issues');
+  assert.match(issue.body.body, /@admin1/);
   assert.match(issue.body.body, /Bypass-reason: prod down/);
   assert.ok(has(gh, 'POST', '/actions/workflows/ci.yml/dispatches'));
 });
 
-test('audit: all-queue pushes do nothing', async () => {
-  const gh = fakeGitHub({ 'GET /commits/a/pulls': [{ merged_at: 'x', merged_by: { login: 'mq-app[bot]' } }] });
-  assert.deepEqual(await audit(gh, config, { after: 'a', commits: [{ id: 'a', message: 'm' }] }), []);
-  assert.ok(!has(gh, 'POST', '/issues'));
+test('audit: pushes by the queue App do nothing', async () => {
+  const gh = fakeGitHub();
+  const event = { after: 'a', pusher: { name: 'mq-app[bot]' }, commits: [{ id: 'a', message: 'm' }] };
+  assert.deepEqual(await audit(gh, config, event, 'x'), []);
+  assert.equal(gh.calls.length, 0);
 });
 
 test('bypassReason', () => {

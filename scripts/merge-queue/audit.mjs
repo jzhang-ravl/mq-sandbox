@@ -10,18 +10,24 @@ export function bypassReason(message) {
 }
 
 export async function audit(gh, config, event, actor) {
+  // The push event names who pushed; queue merges are pushed by the App's bot user.
+  // (The commit-to-PR endpoint omits merged_by, so it cannot be used for this.)
   const bot = `${config.appSlug}[bot]`;
+  const pusher = event.pusher?.name ?? actor;
+  if (pusher === bot) {
+    console.log('pushed by the queue App');
+    return [];
+  }
   const unqueued = [];
   for (const c of event.commits ?? []) {
     const pulls = await gh.get(`/commits/${c.id}/pulls`);
-    const viaQueue = pulls.some((p) => p.merged_at && p.merged_by?.login === bot);
-    if (!viaQueue) unqueued.push({ ...c, pr: pulls[0]?.number });
+    unqueued.push({ ...c, pr: pulls.find((p) => p.merge_commit_sha === c.id)?.number });
   }
 
   if (unqueued.length) {
     const short = event.after.slice(0, 7);
     const body = [
-      `Pushed to \`${config.baseBranch}\` by @${event.pusher?.name ?? actor} without the merge queue.`,
+      `Pushed to \`${config.baseBranch}\` by @${pusher} without the merge queue.`,
       '',
       ...unqueued.map((c) => {
         const reason = bypassReason(c.message) ?? '**missing** (add a `Bypass-reason:` trailer next time)';

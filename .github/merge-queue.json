@@ -8,9 +8,17 @@
     "paused": "queue:paused",
     "bypass": "queue-bypass"
   },
-  "requiredChecks": ["Tests"],
+  "requiredChecks": [
+    "Tests"
+  ],
+  "queueChecks": [
+    "Tests"
+  ],
   "ciWorkflow": "ci.yml",
-  "testBranchPrefix": "mq/",
+  "ciDispatchInputs": {
+    "skip_all": "false"
+  },
+  "testBranchPrefix": "mq/pr-",
   "ciTimeoutMinutes": 20,
   "flakeRetries": 1,
   "maxStepsPerRun": 5

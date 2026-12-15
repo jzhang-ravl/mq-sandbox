@@ -26,8 +26,13 @@ Any push to main that did not come through the queue App opens a `queue-bypass` 
 ## Files
 
 - `.github/merge-queue.json`: settings, always read from main. `mode` is `off`, `dry-run` or `on`.
+  - `requiredChecks`: check names that must pass on the PR head (matched exactly; `skipped` counts as passing).
+  - `queueChecks`: check names that must pass on the queue's test run. A green run where every one of them was skipped does not count.
+  - `ciDispatchInputs`: inputs sent when dispatching CI on a test branch, so optional modes can't switch tests off.
+  - `testBranchPrefix`: test branches are `<prefix><pr>`, e.g. `mq/pr-12`, so they don't look like `<type>/<issue>` branch names.
 - `.github/workflows/merge-queue.yml`: runs the queue on CI completion, PR events (via `merge-queue-trigger.yml`), `/queue` comments and every 10 minutes. It does not use `pull_request_target`.
 - `.github/workflows/merge-queue-audit.yml`: flags pushes to main that bypassed the queue.
-- `.github/workflows/ci.yml`: stub CI; fails only if `.ci/outcome` contains `fail`.
+- `.github/workflows/ci.yml`: stub CI with change detection, sharded tests and a `Tests` report job; controls are documented in the file.
+- `.github/workflows/promote.yml`, `branch-status.yml`: stand-ins for a deploy pipeline on push to main and for automation that parses branch names.
 - `.github/workflows/push-check.yml`, `mq-spike.yml`: one-off checks of App behaviour.
 - `scripts/merge-queue/`: the queue (`decide.mjs` is the pure decision logic). Tests: `npm test`.

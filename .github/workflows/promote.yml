@@ -1,0 +1,19 @@
+# Stands in for a deploy pipeline: every push to main fast-forwards `dev`.
+name: Promote
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+permissions:
+  contents: write
+concurrency:
+  group: promote-dev
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: git push origin "$GITHUB_SHA:refs/heads/dev"

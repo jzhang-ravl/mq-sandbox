@@ -59,7 +59,11 @@ async function landNow(gh, config, issue, user, rest) {
 
   let res;
   try {
-    res = await gh.req('PUT', `/pulls/${args.pr}/merge`, { merge_method: 'squash', sha: pr.head.sha });
+    res = await gh.req('PUT', `/pulls/${args.pr}/merge`, {
+      merge_method: 'squash',
+      sha: pr.head.sha,
+      commit_title: `${pr.title} (#${args.pr})`,
+    });
   } catch (e) {
     return comment(gh, issue, `Could not land #${args.pr}: ${e.message}`);
   }

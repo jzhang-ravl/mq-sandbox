@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide } from '../decide.mjs';
+import { decide, queueRunVerdict } from '../decide.mjs';
 
 const config = {
   mode: 'on',
@@ -19,7 +19,7 @@ const pr = (number, over = {}) => ({
   headSha: `h${number}`, headTree: `ht${number}`, behindBy: 3, checks: green, ...over,
 });
 const testFor = (n, over = {}) => ({
-  pr: n, sha: `m${n}`, base: 'main1', head: `h${n}`, tree: `mt${n}`, createdAt: ago(2), run: null, ...over,
+  pr: n, sha: `m${n}`, base: 'main1', head: `h${n}`, tree: `mt${n}`, createdAt: ago(2), run: null, checks: green, ...over,
 });
 const run = (over = {}) => ({ id: 99, status: 'in_progress', conclusion: null, attempt: 1, url: 'run', createdAt: ago(2), startedAt: ago(2), ...over });
 const snap = (over = {}) => ({ config, now: NOW, paused: false, mainSha: 'main1', prs: [], tests: {}, ...over });
@@ -103,7 +103,7 @@ test('main moved during the test: test again on new main', () => {
 
 test('green queue CI merges, expecting the tested tree', () => {
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'success' }) }) } }));
-  assert.deepEqual(a, { type: 'merge', pr: 1, head: 'h1', base: 'main1', expectTree: 'mt1', via: 'queue CI passed' });
+  assert.deepEqual(a, { type: 'merge', pr: 1, title: 'PR 1', head: 'h1', base: 'main1', expectTree: 'mt1', via: 'queue CI passed' });
 });
 
 test('first red run is re-run once', () => {
@@ -167,4 +167,57 @@ test('a PR with failing checks further back in line is removed straight away', (
   const s = snap({ prs: [pr(1), pr(2, { checks: failing })], tests: { 1: testFor(1, { run: run() }) } });
   assert.deepEqual(types(decide(s)), ['dequeue', 'idle']);
   assert.equal(decide(s)[0].pr, 2);
+});
+
+const done = { status: 'completed', conclusion: 'success' };
+test('a green queue run that skipped every required job does not merge', () => {
+  const skipped = { Tests: { status: 'completed', conclusion: 'skipped' } };
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }), checks: skipped });
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
+  assert.equal(a.type, 'dequeue');
+  assert.match(a.reason, /every required check was skipped/);
+});
+
+test('a green queue run missing a named check does not merge', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }), checks: {} });
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
+  assert.match(a.reason, /"Tests" did not report/);
+});
+
+test('queueRunVerdict: skipped is fine as long as something ran', () => {
+  const names = ['Build', 'Backend Build'];
+  assert.equal(queueRunVerdict({ Build: done, 'Backend Build': { status: 'completed', conclusion: 'skipped' } }, names), null);
+  assert.match(queueRunVerdict({ Build: done, 'Backend Build': { status: 'completed', conclusion: 'failure' } }, names), /"Backend Build" did not pass/);
+  assert.match(queueRunVerdict({ Build: done }, names), /did not report/);
+});
+
+test('queue checks can differ from PR checks', () => {
+  const cfg = { ...config, queueChecks: ['Build'] };
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }), checks: { Build: done } });
+  assert.equal(decide(snap({ config: cfg, prs: [pr(1)], tests: { 1: t } }))[0].type, 'merge');
+});
+
+test('hotfix waits while the front PR has a finished green test that has not merged yet', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }) });
+  const [a] = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: t } }));
+  assert.equal(a.type, 'merge');
+  assert.equal(a.pr, 1);
+});
+
+test('hotfix waits while the front PR is dispatched but CI has not started', () => {
+  const [a] = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: testFor(1) } }));
+  assert.deepEqual(a, { type: 'idle', reason: 'waiting for queue CI to start for #1' });
+});
+
+test('hotfix waits while the front PR is re-tested after main moved', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'success' }) });
+  const [a] = decide(snap({ mainSha: 'main2', prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: t } }));
+  assert.equal(a.type, 'build');
+  assert.equal(a.pr, 1);
+});
+
+test('after a final failure the in-flight PR is removed and the hotfix goes next', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'failure', attempt: 2 }) });
+  const a = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: t } }));
+  assert.deepEqual(types(a), ['dequeue']);
 });

@@ -77,11 +77,16 @@ export function decide(s) {
     .filter((t) => !queued.has(t.pr))
     .map((t) => ({ type: 'cleanup', pr: t.pr }));
 
+  // Only Merge queue control resumes (it needs maintain); closing the issue by hand needs only triage.
+  if (s.reopenPause) actions.push({ type: 'reopen', issue: s.reopenPause });
   if (s.paused) return [...actions, { type: 'idle', reason: 'paused' }];
 
   const testOf = (pr) => {
     const t = s.tests[pr.number];
-    return t && !t.incomplete ? t : undefined;
+    if (!t || t.incomplete) return undefined;
+    // Label removed, new commits, label added again: a fresh request, not a push mid-test.
+    if (t.head !== pr.headSha && Date.parse(pr.queuedAt) > Date.parse(t.createdAt)) return undefined;
+    return t;
   };
 
   // Remove PRs that cannot land, wherever they are in line. Only for reasons that are
@@ -156,11 +161,11 @@ function nextStep(pr, test, s) {
   // never removed for this. Dispatch again, and pause if CI never starts at all.
   if (!run) {
     const waited = minutes(test.createdAt);
-    if (waited <= DISPATCH_GRACE_MINUTES) return [{ type: 'idle', reason: `waiting for queue CI to start for #${n}` }];
+    if (waited <= DISPATCH_GRACE_MINUTES) return [{ type: 'idle', reason: `waiting for queue CI to start for #${n}`, wake: true }];
     if (waited > config.ciTimeoutMinutes) {
       return [{ type: 'pause', reason: `queue CI for #${n} has not started after ${Math.round(waited)} minutes. Check GitHub Actions, and that ${config.ciWorkflow} can run on ${config.testBranchPrefix}* branches.` }];
     }
-    return [{ type: 'dispatch', pr: n, reason: `queue CI had not started after ${Math.round(waited)} minutes` }];
+    return [{ type: 'dispatch', pr: n, reason: `queue CI had not started after ${Math.round(waited)} minutes`, wake: true }];
   }
 
   if (run.status !== 'completed') {
@@ -179,6 +184,13 @@ function nextStep(pr, test, s) {
     // Usually CI configuration or a lagging API, not the PR: stop and let someone look.
     if (verdict) return [{ type: 'pause', reason: `queue CI for #${n} passed but ${verdict}, so nothing was proven (${run.url}). Check the CI workflow and \`queueChecks\`; #${n} keeps its place.` }];
     return [{ type: 'merge', pr: n, title: pr.title, head: pr.headSha, base: mainSha, expectTree: test.tree, via: 'queue CI passed' }];
+  }
+
+  // The run failed, but every check the queue needs passed: something else in the CI
+  // workflow failed (a step that assumes a PR, an optional job). Not the PR's fault.
+  const names = config.queueChecks ?? config.requiredChecks;
+  if (!queueRunVerdict(test.checks ?? {}, names)) {
+    return [{ type: 'pause', reason: `queue CI for #${n} failed (${run.url}), but every queue check passed, so a job outside \`queueChecks\` failed. Fix the CI workflow for ${config.testBranchPrefix}* branches; #${n} keeps its place.` }];
   }
 
   const history = run.history ?? Array(run.attempt).fill('fail');

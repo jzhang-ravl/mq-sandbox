@@ -18,9 +18,13 @@ const pr = (number, over = {}) => ({
   number, title: `PR ${number}`, draft: false, labels: ['queue'], queuedAt: ago(60 - number),
   headSha: `h${number}`, headTree: `ht${number}`, behindBy: 3, checks: green, ...over,
 });
-const testFor = (n, over = {}) => ({
-  pr: n, sha: `m${n}`, base: 'main1', head: `h${n}`, tree: `mt${n}`, createdAt: ago(2), run: null, checks: green, ...over,
-});
+const redChecks = { Tests: { status: 'completed', conclusion: 'failure', url: 'u' } };
+// A failed run's queue checks are red unless a test says otherwise.
+const testFor = (n, over = {}) => {
+  const t = { pr: n, sha: `m${n}`, base: 'main1', head: `h${n}`, tree: `mt${n}`, createdAt: ago(2), run: null, checks: green, ...over };
+  if (!('checks' in over) && t.run?.status === 'completed' && t.run.conclusion !== 'success') t.checks = redChecks;
+  return t;
+};
 const run = (over = {}) => ({ id: 99, status: 'in_progress', conclusion: null, attempt: 1, url: 'run', createdAt: ago(2), startedAt: ago(2), ...over });
 const snap = (over = {}) => ({ config, now: NOW, paused: false, mainSha: 'main1', prs: [], tests: {}, ...over });
 const types = (actions) => actions.map((a) => a.type);
@@ -225,7 +229,7 @@ test('hotfix waits while the front PR has a finished green test that has not mer
 
 test('hotfix waits while the front PR is dispatched but CI has not started', () => {
   const [a] = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: testFor(1) } }));
-  assert.deepEqual(a, { type: 'idle', reason: 'waiting for queue CI to start for #1' });
+  assert.deepEqual(a, { type: 'idle', reason: 'waiting for queue CI to start for #1', wake: true });
 });
 
 test('hotfix waits while the front PR is re-tested after main moved', () => {
@@ -351,4 +355,23 @@ test('queueStatus: paused, and PRs being removed get no queued status', () => {
 
 test('classifyAttempt: a failed run with no failed job (only cancelled) is infra', () => {
   assert.equal(classifyAttempt('failure', [{ conclusion: 'cancelled', steps: [] }, { conclusion: 'success', steps: [] }]), 'infra');
+});
+
+test('a failed queue run whose queue checks all passed pauses (CI config), never removes the PR', () => {
+  const t = testFor(1, { run: run({ status: 'completed', conclusion: 'failure', attempt: 2, history: ['fail', 'fail'] }), checks: green });
+  const a = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
+  assert.equal(a[0].type, 'pause');
+  assert.match(a[0].reason, /outside `queueChecks`/);
+});
+
+test('label removed, new commits pushed, label added again: rebuilt, not removed', () => {
+  const t = testFor(1, { createdAt: ago(10), run: run() });
+  const a = decide(snap({ prs: [pr(1, { headSha: 'h1-new', queuedAt: ago(1) })], tests: { 1: t } }));
+  assert.equal(a[0].type, 'build');
+  assert.equal(a[0].head, 'h1-new');
+});
+
+test('a pause issue closed by hand is reopened', () => {
+  const a = decide(snap({ paused: true, reopenPause: 64, prs: [pr(1)] }));
+  assert.deepEqual(a, [{ type: 'reopen', issue: 64 }, { type: 'idle', reason: 'paused' }]);
 });

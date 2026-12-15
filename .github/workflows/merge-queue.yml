@@ -19,7 +19,8 @@ concurrency:
 jobs:
   reconcile:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Up to 7 minutes of waiting and looking again (main.mjs), plus the work itself.
+    timeout-minutes: 15
     environment: merge-queue
     steps:
       - uses: actions/checkout@v7

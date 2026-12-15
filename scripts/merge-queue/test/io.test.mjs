@@ -238,10 +238,13 @@ test('control: land-now merges without a test, records it on the PR and starts C
     ...role('maintain'),
     'GET /pulls/12': { state: 'open', title: 'Hotfix', head: { sha: 'h12' }, base: { ref: 'main' } },
     'PUT /pulls/12/merge': { sha: 'n12' },
+    'POST /issues': { number: 77 },
   });
   await run_(gh, { action: 'land-now', pr: '#12', reason: 'prod down' });
   assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h12', commit_title: 'Hotfix (#12)' });
-  assert.ok(!has(gh, 'POST', '/issues'), 'no issue');
+  const order = gh.calls.map((c) => `${c.method} ${c.path}`);
+  assert.ok(order.indexOf('POST /issues') < order.indexOf('PUT /pulls/12/merge'), 'queue paused before merging');
+  assert.ok(order.indexOf('PATCH /issues/77') > order.indexOf('PUT /pulls/12/merge'), 'and resumed after');
   assert.deepEqual(gh.calls.find((c) => c.path === '/actions/workflows/ci.yml/dispatches').body, { ref: 'main' });
   assert.match(comments(gh, 12)[0], /Reason: prod down/);
 });
@@ -309,7 +312,7 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
     ],
     'GET /git/commits/m4': { message: 'mq: test #4 on main\n\nbase main1\nhead h4', sha: 'm4', tree: { sha: 'mt4' }, parents: [{ sha: 'main1' }, { sha: 'h4' }],
       committer: { date: '2026-12-03T01:00:00Z' } },
-    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&head_sha=m4&per_page=5': { workflow_runs: [
+    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&event=workflow_dispatch&head_sha=m4&per_page=5': { workflow_runs: [
       { id: 77, status: 'completed', conclusion: 'success', run_attempt: 1, html_url: 'r77',
         created_at: 'c', run_started_at: 's' },
     ] },
@@ -329,18 +332,24 @@ test('snapshot reads PRs, checks, labels and test branches from the API', async 
   assert.equal(s.tests[4].checks.Tests.conclusion, 'success');
 });
 
-test('isPaused ignores a pause issue the list still shows but that is already closed', async () => {
-  const { isPaused } = await import('../snapshot.mjs');
-  const gh = fakeGitHub({
-    'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }],
-    'GET /issues/9': { number: 9, state: 'closed' },
-  });
-  assert.equal(await isPaused(gh, config), false);
-  const gh2 = fakeGitHub({
-    'GET /issues?state=open&labels=queue%3Apaused': [{ number: 9 }],
-    'GET /issues/9': { number: 9, state: 'open' },
-  });
-  assert.equal(await isPaused(gh2, config), true);
+const bot = { login: 'mq-app[bot]' };
+test('pause state: the newest App-made pause issue decides; a lagging list is re-checked', async () => {
+  const { pauseState } = await import('../snapshot.mjs');
+  const list = (issues, fresh) => fakeGitHub({ 'GET /issues?state=all&labels=queue%3Apaused&sort=created&direction=desc&per_page=20': issues, 'GET /issues/9': fresh });
+  assert.deepEqual(await pauseState(list([{ number: 9, user: bot }], { state: 'closed', closed_by: bot }), config), { paused: false });
+  assert.deepEqual(await pauseState(list([{ number: 9, user: bot }], { state: 'open' }), config), { paused: true });
+});
+
+test('pause state: a queue:paused label on anyone else\'s issue does nothing', async () => {
+  const { pauseState } = await import('../snapshot.mjs');
+  const gh = fakeGitHub({ 'GET /issues?state=all&labels=queue%3Apaused&sort=created&direction=desc&per_page=20': [{ number: 9, user: { login: 'dev' } }] });
+  assert.deepEqual(await pauseState(gh, config), { paused: false });
+});
+
+test('pause state: an App pause issue closed by a person still pauses, and is reopened', async () => {
+  const { pauseState } = await import('../snapshot.mjs');
+  const gh = fakeGitHub({ 'GET /issues?state=all&labels=queue%3Apaused&sort=created&direction=desc&per_page=20': [{ number: 9, user: bot }], 'GET /issues/9': { state: 'closed', closed_by: { login: 'dev' } } });
+  assert.deepEqual(await pauseState(gh, config), { paused: true, reopen: 9 });
 });
 
 test('prCiState reads the tested merge commit from the PR run title', async () => {
@@ -400,7 +409,7 @@ test('checkMainRun: ignores green runs, PR runs, queue branches, old heads and a
     assert.equal(await checkMainRun(gh, config, run, noop), null);
     assert.ok(!has(gh, 'POST', '/issues'));
   }
-  const paused = fakeGitHub({ ...routes, ...redJobs(2), 'GET /issues?state=open&labels=queue%3Apaused': [{ number: 3 }], 'GET /issues/3': { state: 'open' } });
+  const paused = fakeGitHub({ ...routes, ...redJobs(2), 'GET /issues?state=all&labels=queue%3Apaused&sort=created&direction=desc&per_page=20': [{ number: 3, user: bot }], 'GET /issues/3': { state: 'open' } });
   assert.equal(await checkMainRun(paused, config, mainRun(), noop), null);
   assert.ok(!has(paused, 'POST', '/issues'));
 });
@@ -437,7 +446,7 @@ test('snapshot classifies each failed attempt of a queue run', async () => {
     'GET /git/commits/h4': { tree: { sha: 'ht4' } },
     'GET /git/matching-refs/heads/mq/': [{ ref: 'refs/heads/mq/4', object: { sha: 'm4' } }],
     'GET /git/commits/m4': { message: 'mq: test #4 on main\n\nbase main1\nhead h4', sha: 'm4', tree: { sha: 'mt4' }, parents: [{ sha: 'main1' }, { sha: 'h4' }], committer: { date: 'd' } },
-    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&head_sha=m4&per_page=5': { workflow_runs: [
+    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&event=workflow_dispatch&head_sha=m4&per_page=5': { workflow_runs: [
       { id: 77, status: 'completed', conclusion: 'failure', run_attempt: 2, html_url: 'r77', created_at: 'c', run_started_at: 's' }] },
     'GET /actions/runs/77/attempts/1': { conclusion: 'startup_failure' },
     'GET /actions/runs/77/attempts/1/jobs?per_page=100': [],
@@ -654,4 +663,89 @@ test('control: land-now closes the PR\'s open Merge queue check', async () => {
   await run_(gh, { action: 'land-now', pr: '12', reason: 'prod down' });
   const patch = gh.calls.find((c) => c.path === '/check-runs/44');
   assert.equal(patch.body.conclusion, 'success');
+});
+
+test('control: land-now waits for a running queue run, and still resumes if the merge fails', async () => {
+  const { ControlTiming } = await import('../timing.mjs');
+  const saved = { ...ControlTiming };
+  Object.assign(ControlTiming, { pollMs: 1, maxWaitMs: 3, sleep: async () => {} });
+  let polls = 0;
+  const gh = fakeGitHub({
+    ...role('maintain'),
+    'GET /pulls/12': { state: 'open', title: 'T', head: { sha: 'h12' }, base: { ref: 'main' } },
+    'POST /issues': { number: 77 },
+    'GET /actions/workflows/merge-queue.yml/runs?status=in_progress&per_page=5': () => ({ workflow_runs: polls++ < 2 ? [{ id: 1 }] : [] }),
+    'PUT /pulls/12/merge': fail(405, 'Base branch was modified'),
+  });
+  await assert.rejects(run_(gh, { action: 'land-now', pr: '12', reason: 'x' }));
+  assert.equal(polls, 3);
+  assert.ok(gh.calls.some((c) => c.method === 'PATCH' && c.path === '/issues/77' && c.body.state === 'closed'), 'resumed');
+  Object.assign(ControlTiming, saved);
+});
+
+test('control: land-now gives up, merging nothing, if the queue run never finishes', async () => {
+  const { ControlTiming } = await import('../timing.mjs');
+  const saved = { ...ControlTiming };
+  Object.assign(ControlTiming, { pollMs: 1, maxWaitMs: 3, sleep: async () => {} });
+  const gh = fakeGitHub({
+    ...role('maintain'),
+    'GET /pulls/12': { state: 'open', title: 'T', head: { sha: 'h12' }, base: { ref: 'main' } },
+    'POST /issues': { number: 77 },
+    'GET /actions/workflows/merge-queue.yml/runs?status=in_progress&per_page=5': { workflow_runs: [{ id: 1 }] },
+  });
+  await assert.rejects(run_(gh, { action: 'land-now', pr: '12', reason: 'x' }), /still running/);
+  assert.ok(!gh.calls.some((c) => c.method === 'PUT'));
+  Object.assign(ControlTiming, saved);
+});
+
+test('build: a 409 that is not a merge conflict (a ruleset) pauses, keeping the PR', async () => {
+  const gh = fakeGitHub({ 'POST /merges': fail(409, 'Repository rule violations found') });
+  assert.equal(await execute(gh, config, { type: 'build', pr: 4, head: 'h4', base: 'main1' }, noop), false);
+  assert.equal(comments(gh, 4).length, 0);
+  assert.match(gh.calls.find((c) => c.path === '/issues').body.body, /rule violations/);
+});
+
+test('reopen: a pause issue closed by hand is reopened with an explanation', async () => {
+  const gh = fakeGitHub();
+  await execute(gh, config, { type: 'reopen', issue: 64 }, noop);
+  assert.ok(gh.calls.some((c) => c.method === 'PATCH' && c.path === '/issues/64' && c.body.state === 'open'));
+  assert.match(comments(gh, 64)[0], /Merge queue control/);
+});
+
+test('merge refusal timer survives the status sync between runs', async () => {
+  const { setClock } = await import('../execute.mjs');
+  const { decide } = await import('../decide.mjs');
+  const { queueStatus, syncStatusChecks } = await import('../status.mjs');
+  setClock(() => Date.parse('2026-12-15T12:00:00Z'));
+  // The PR is up to date and green, so the queue wants to merge it; its check holds an earlier refusal.
+  const check = { id: 5, status: 'in_progress', title: 'Up next: GitHub refused the merge for now, retrying', summary: 'Refused since 2026-12-15T11:30:00Z: x' };
+  const s = { config: { ...config, labels: { queue: 'queue', hotfix: 'queue:hotfix', paused: 'queue:paused' } }, now: Date.parse('2026-12-15T12:00:00Z'), paused: false, mainSha: 'main1', tests: {},
+    prs: [{ number: 4, title: 'T', draft: false, labels: ['queue'], queuedAt: 'a', headSha: 'h4', headTree: 't4', behindBy: 0,
+      checks: { Tests: { status: 'completed', conclusion: 'success' } }, statusCheck: check }] };
+  const actions = decide(s);
+  assert.equal(actions[0].type, 'merge');
+  const gh = refuse(405, 'Required status check "Deploy" is expected.');
+  const checks = await syncStatusChecks(gh, config, queueStatus(s, actions), noop);
+  assert.ok(!gh.calls.some((c) => c.path === '/check-runs/5'), 'sync leaves the refusal check alone');
+  await execute(gh, config, { ...actions[0], statusCheck: checks[4] }, noop);
+  assert.match(gh.calls.find((c) => c.path === '/issues').body.body, /for 30 minutes/);
+  setClock(() => Date.now());
+});
+
+test('github client retries a GET on a 403 rate limit, never on another 403', async () => {
+  let calls = 0;
+  const reply = (status, message) => ({ ok: status < 400, status, statusText: '', headers: { get: () => null }, json: async () => (status < 400 ? { ok: 1 } : { message }) });
+  let gh = github({ token: 't', repo: 'o/r', retryDelays: [0, 0], fetchImpl: async () => (calls++ === 0 ? reply(403, 'API rate limit exceeded') : reply(200)) });
+  assert.deepEqual(await gh.get('/x'), { ok: 1 });
+  calls = 0;
+  gh = github({ token: 't', repo: 'o/r', retryDelays: [0, 0], fetchImpl: async () => { calls++; return reply(403, 'Resource not accessible by integration'); } });
+  await assert.rejects(gh.get('/x'));
+  assert.equal(calls, 1);
+});
+
+test('land-now and the audit start CI on main with the pinned dispatch inputs', async () => {
+  const cfg = { ...config, ciDispatchInputs: { skip_all: 'false' } };
+  const gh = fakeGitHub({ 'GET /commits/a1/pulls': [] });
+  await audit(gh, cfg, { after: 'a1', pusher: { name: 'dev' }, commits: [{ id: 'a1', message: 'm' }] }, 'dev', noop);
+  assert.deepEqual(gh.calls.find((c) => c.path.endsWith('/dispatches')).body, { ref: 'main', inputs: { skip_all: 'false' } });
 });

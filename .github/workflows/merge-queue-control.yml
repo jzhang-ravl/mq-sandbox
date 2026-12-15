@@ -21,7 +21,8 @@ permissions: {}
 jobs:
   control:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # land-now waits up to 5 minutes for a running queue run to finish.
+    timeout-minutes: 10
     # Limited to main, so the key never reaches a run started from another branch.
     environment: merge-queue
     steps:

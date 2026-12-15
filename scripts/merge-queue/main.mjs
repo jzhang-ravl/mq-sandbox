@@ -6,6 +6,7 @@ import { snapshot } from './snapshot.mjs';
 import { decide } from './decide.mjs';
 import { execute } from './execute.mjs';
 import { handleComment } from './commands.mjs';
+import { checkMainRun } from './audit.mjs';
 
 const env = process.env;
 const config = JSON.parse(readFileSync('.github/merge-queue.json', 'utf8'));
@@ -33,7 +34,9 @@ async function reconcile(overrides = {}) {
 }
 
 try {
-  const result = env.GITHUB_EVENT_NAME === 'issue_comment' ? await handleComment(gh, config, event, log) : null;
+  let result = null;
+  if (env.GITHUB_EVENT_NAME === 'issue_comment') result = await handleComment(gh, config, event, log);
+  if (env.GITHUB_EVENT_NAME === 'workflow_run' && config.mode === 'on') result = await checkMainRun(gh, config, event.workflow_run, log);
   await reconcile(typeof result === 'object' && result ? result : {});
 } finally {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `### Merge queue\n\n${lines.join('\n') || '- nothing to do'}\n`);

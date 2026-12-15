@@ -34,6 +34,11 @@ export async function pause(gh, config, by, reason) {
   });
 }
 
+export async function dispatchCi(gh, config, ref) {
+  const inputs = config.ciDispatchInputs ?? {};
+  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, Object.keys(inputs).length ? { ref, inputs } : { ref });
+}
+
 async function setRef(gh, ref, sha) {
   try {
     await gh.req('PATCH', `/git/refs/heads/${ref}`, { sha, force: true });
@@ -64,8 +69,7 @@ async function build(gh, config, a, log) {
     await dequeue(gh, config, a.pr, `its changes are already on ${config.baseBranch}.`);
     return true;
   }
-  const inputs = config.ciDispatchInputs ?? {};
-  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, Object.keys(inputs).length ? { ref, inputs } : { ref });
+  await dispatchCi(gh, config, ref);
   log(`#${a.pr}: built ${ref} (${a.reason}), CI started`);
   return false;
 }
@@ -114,8 +118,17 @@ export async function execute(gh, config, a, log) {
       await gh.req('POST', `/actions/runs/${a.runId}/cancel`).catch(ignore(409));
       return false;
     case 'rerun':
-      await gh.req('POST', `/actions/runs/${a.runId}/rerun-failed-jobs`);
-      log(`#${a.pr}: queue CI failed, re-running failed jobs once`);
+      // A full re-run after an infra failure: a run that never started has no failed jobs to re-run.
+      await gh.req('POST', `/actions/runs/${a.runId}/${a.full ? 'rerun' : 'rerun-failed-jobs'}`);
+      log(`#${a.pr}: queue CI failed (${a.reason}), ${a.full ? 're-running the whole run' : 're-running failed jobs'}`);
+      return false;
+    case 'dispatch':
+      await dispatchCi(gh, config, testRef(config, a.pr));
+      log(`#${a.pr}: ${a.reason}, CI dispatched again`);
+      return false;
+    case 'pause':
+      await pause(gh, config, 'the merge queue', a.reason);
+      log(`paused: ${a.reason}`);
       return false;
     case 'build':
       return build(gh, config, a, log);

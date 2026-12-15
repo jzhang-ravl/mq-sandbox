@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execute } from '../execute.mjs';
 import { handleComment, parseCommand, parseLandNow } from '../commands.mjs';
-import { audit, bypassReason } from '../audit.mjs';
+import { audit, bypassReason, checkMainRun } from '../audit.mjs';
+import { github } from '../github.mjs';
 import { GitHubError } from '../github.mjs';
 
 const config = {
@@ -188,7 +189,7 @@ test('/queue resume closes pause issues', async () => {
   assert.ok(gh.calls.some((c) => c.method === 'PATCH' && c.path === '/issues/9' && c.body.state === 'closed'));
 });
 
-test('/queue land-now merges without a test and opens a bypass issue', async () => {
+test('/queue land-now merges without a test, records it on the PR and starts CI on main', async () => {
   const gh = fakeGitHub({
     ...role('maintain'),
     'GET /pulls/12': { state: 'open', title: 'Hotfix', head: { sha: 'h12' } },
@@ -196,8 +197,8 @@ test('/queue land-now merges without a test and opens a bypass issue', async () 
   });
   await handleComment(gh, config, commentEvent('/queue land-now #12 prod down'), noop);
   assert.deepEqual(gh.calls.find((c) => c.method === 'PUT').body, { merge_method: 'squash', sha: 'h12', commit_title: 'Hotfix (#12)' });
-  const issue = gh.calls.find((c) => c.method === 'POST' && c.path === '/issues');
-  assert.deepEqual(issue.body.labels, ['queue-bypass']);
+  assert.ok(!has(gh, 'POST', '/issues'), 'no issue');
+  assert.deepEqual(gh.calls.find((c) => c.path === '/actions/workflows/ci.yml/dispatches').body, { ref: 'main' });
   assert.match(comments(gh, 12)[0], /Reason: prod down/);
 });
 
@@ -214,7 +215,7 @@ test('unknown command replies with help', async () => {
   assert.match(comments(gh, 5)[0], /Merge queue commands/);
 });
 
-test('audit: pushes by someone other than the App open a bypass issue and run CI', async () => {
+test('audit: pushes by someone other than the App are recorded on the PR and run CI, no issue', async () => {
   const event = {
     after: 'abcdef1234',
     pusher: { name: 'admin1' },
@@ -222,11 +223,11 @@ test('audit: pushes by someone other than the App open a bypass issue and run CI
   };
   // Real API shape: no merged_by on this endpoint.
   const gh = fakeGitHub({ 'GET /commits/bbb2222/pulls': [{ number: 4, merged_at: 'x', merge_commit_sha: 'bbb2222' }] });
-  const flagged = await audit(gh, config, event, 'admin1');
+  const flagged = await audit(gh, config, event, 'admin1', noop);
   assert.deepEqual(flagged.map((c) => c.pr), [4]);
-  const issue = gh.calls.find((c) => c.path === '/issues');
-  assert.match(issue.body.body, /@admin1/);
-  assert.match(issue.body.body, /Bypass-reason: prod down/);
+  assert.ok(!has(gh, 'POST', '/issues'), 'no issue');
+  assert.match(comments(gh, 4)[0], /@admin1/);
+  assert.match(comments(gh, 4)[0], /Bypass-reason: prod down/);
   assert.ok(has(gh, 'POST', '/actions/workflows/ci.yml/dispatches'));
 });
 
@@ -337,4 +338,92 @@ test('prCiState reads the tested merge commit from the PR run title', async () =
   const plain = { ...routes, 'GET /actions/workflows/ci.yml/runs?event=pull_request&head_sha=h4&per_page=5': { workflow_runs: [
     { id: 5, status: 'completed', conclusion: 'success', display_title: 'Fix' }] } };
   assert.equal(await prCiState(fakeGitHub(plain), config, 'h4'), null);
+});
+
+const mainRun = (over = {}) => ({ id: 31, head_branch: 'main', head_sha: 'main1', event: 'workflow_dispatch',
+  path: '.github/workflows/ci.yml', conclusion: 'failure', run_attempt: 2, html_url: 'r31', ...over });
+
+test('checkMainRun: red CI on main after a bypass pauses the queue once', async () => {
+  const gh = fakeGitHub({ 'GET /git/ref/heads/main': { object: { sha: 'main1' } } });
+  assert.deepEqual(await checkMainRun(gh, config, mainRun(), noop), { paused: true });
+  const issue = gh.calls.find((c) => c.method === 'POST' && c.path === '/issues');
+  assert.deepEqual(issue.body.labels, ['queue:paused']);
+  assert.match(issue.body.body, /r31/);
+});
+
+test('checkMainRun: first failure is re-run, not paused', async () => {
+  const gh = fakeGitHub({ 'GET /git/ref/heads/main': { object: { sha: 'main1' } } });
+  assert.equal(await checkMainRun(gh, config, mainRun({ run_attempt: 1 }), noop), null);
+  assert.ok(has(gh, 'POST', '/actions/runs/31/rerun-failed-jobs'));
+  assert.ok(!has(gh, 'POST', '/issues'));
+});
+
+test('checkMainRun: ignores green runs, PR runs, queue branches, old heads and an already paused queue', async () => {
+  const routes = { 'GET /git/ref/heads/main': { object: { sha: 'main1' } } };
+  for (const run of [mainRun({ conclusion: 'success' }), mainRun({ event: 'pull_request' }), mainRun({ head_branch: 'mq/4' }),
+    mainRun({ conclusion: 'cancelled' }), mainRun({ head_sha: 'old' }), mainRun({ path: '.github/workflows/other.yml' })]) {
+    const gh = fakeGitHub(routes);
+    assert.equal(await checkMainRun(gh, config, run, noop), null);
+    assert.ok(!has(gh, 'POST', '/issues'));
+  }
+  const paused = fakeGitHub({ ...routes, 'GET /issues?state=open&labels=queue%3Apaused': [{ number: 3 }], 'GET /issues/3': { state: 'open' } });
+  assert.equal(await checkMainRun(paused, config, mainRun(), noop), null);
+  assert.ok(!has(paused, 'POST', '/issues'));
+});
+
+test('github client retries GETs on 5xx but never retries writes', async () => {
+  const replies = [{ status: 502 }, { status: 503 }, { status: 200, body: { ok: 1 } }];
+  let n = 0;
+  const fetchImpl = async () => {
+    const r = replies[n++];
+    return { ok: r.status < 300, status: r.status, statusText: 'x', headers: { get: () => null }, json: async () => r.body ?? {} };
+  };
+  const gh = github({ token: 't', repo: 'o/r', fetchImpl, retryDelays: [0, 0, 0] });
+  assert.deepEqual(await gh.get('/x'), { ok: 1 });
+  assert.equal(n, 3);
+
+  n = 0;
+  await assert.rejects(gh.req('POST', '/x', {}), /502/);
+  assert.equal(n, 1);
+
+  // 404 is an answer, not a blip.
+  const notFound = github({ token: 't', repo: 'o/r', retryDelays: [0, 0], fetchImpl: async () => { n++; return { ok: false, status: 404, statusText: 'Not Found', headers: { get: () => null }, json: async () => ({}) }; } });
+  n = 0;
+  await assert.rejects(notFound.get('/y'), /404/);
+  assert.equal(n, 1);
+});
+
+test('snapshot classifies failed attempts and asks for Actions health only when a run failed', async () => {
+  const { snapshot } = await import('../snapshot.mjs');
+  const repo = { full_name: 'o/r' };
+  let asked = 0;
+  const gh = fakeGitHub({
+    'GET /git/ref/heads/main': { object: { sha: 'main1' } },
+    'GET /pulls?state=open&base=main&per_page=100': [{ number: 4, title: 'Four', draft: false, created_at: 'c', labels: [{ name: 'queue' }], head: { sha: 'h4', repo }, base: { repo } }],
+    'GET /compare/main1...h4': { behind_by: 0 },
+    'GET /git/commits/h4': { tree: { sha: 'ht4' } },
+    'GET /git/matching-refs/heads/mq/': [{ ref: 'refs/heads/mq/4', object: { sha: 'm4' } }],
+    'GET /git/commits/m4': { sha: 'm4', tree: { sha: 'mt4' }, parents: [{ sha: 'main1' }, { sha: 'h4' }], committer: { date: 'd' } },
+    'GET /actions/workflows/ci.yml/runs?branch=mq%2F4&head_sha=m4&per_page=5': { workflow_runs: [
+      { id: 77, status: 'completed', conclusion: 'failure', run_attempt: 2, html_url: 'r77', created_at: 'c', run_started_at: 's' }] },
+    'GET /actions/runs/77/attempts/1': { conclusion: 'startup_failure' },
+    'GET /actions/runs/77/attempts/1/jobs?per_page=100': [],
+    'GET /actions/runs/77/attempts/2/jobs?per_page=100': [{ conclusion: 'failure', steps: [{ name: 'Run tests', conclusion: 'failure' }] }],
+  });
+  const s = await snapshot(gh, config, 1, {}, async () => { asked++; return false; });
+  assert.deepEqual(s.tests[4].run.history, ['infra', 'fail']);
+  assert.equal(s.actionsHealthy, false);
+  assert.equal(asked, 1);
+});
+
+test('execute: full re-run, dispatch again, pause', async () => {
+  const gh = fakeGitHub();
+  await execute(gh, config, { type: 'rerun', pr: 4, runId: 9, full: true, reason: 'r' }, noop);
+  assert.ok(has(gh, 'POST', '/actions/runs/9/rerun'));
+  await execute(gh, config, { type: 'dispatch', pr: 4, reason: 'r' }, noop);
+  assert.deepEqual(gh.calls.find((c) => c.path.endsWith('/dispatches')).body, { ref: 'mq/4' });
+  await execute(gh, config, { type: 'pause', reason: 'CI never started' }, noop);
+  const issue = gh.calls.find((c) => c.path === '/issues');
+  assert.deepEqual(issue.body.labels, ['queue:paused']);
+  assert.match(issue.body.body, /CI never started/);
 });

@@ -5,8 +5,7 @@
   "labels": {
     "queue": "queue",
     "hotfix": "queue:hotfix",
-    "paused": "queue:paused",
-    "bypass": "queue-bypass"
+    "paused": "queue:paused"
   },
   "requiredChecks": [
     "Tests"
@@ -21,5 +20,6 @@
   "testBranchPrefix": "mq/pr-",
   "ciTimeoutMinutes": 20,
   "flakeRetries": 1,
-  "maxStepsPerRun": 5
+  "maxStepsPerRun": 5,
+  "infraRetries": 3
 }

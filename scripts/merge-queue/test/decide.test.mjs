@@ -108,7 +108,9 @@ test('green queue CI merges, expecting the tested tree', () => {
 
 test('first red run is re-run once', () => {
   const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { run: run({ status: 'completed', conclusion: 'failure' }) }) } }));
-  assert.deepEqual(a, { type: 'rerun', pr: 1, runId: 99 });
+  assert.equal(a.type, 'rerun');
+  assert.equal(a.runId, 99);
+  assert.ok(!a.full, 'a test failure re-runs only the failed jobs');
 });
 
 test('red again after the re-run: removed with the run link', () => {
@@ -124,11 +126,12 @@ test('cancelled run counts as a failure', () => {
   assert.equal(a.type, 'rerun');
 });
 
-test('waiting for CI to start, then giving up after the timeout', () => {
-  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: testFor(1) } }))[0].type, 'idle');
-  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { createdAt: ago(25) }) } }));
-  assert.equal(a.type, 'dequeue');
-  assert.match(a.reason, /did not start/);
+test('CI that never starts: wait, dispatch again, then pause (never remove the PR)', () => {
+  const at = (min, over = {}) => decide(snap({ prs: [pr(1)], tests: { 1: testFor(1, { createdAt: ago(min) }) }, ...over }))[0];
+  assert.equal(at(2).type, 'idle');
+  assert.equal(at(8).type, 'dispatch');
+  assert.equal(at(25).type, 'pause');
+  assert.equal(at(25, { actionsHealthy: false }).type, 'idle');
 });
 
 test('CI running past the timeout is cancelled and the PR removed', () => {
@@ -246,4 +249,57 @@ test('PR CI missing a queue check is not enough', () => {
   const cfg = { ...config, queueChecks: ['Tests', 'Build'] };
   const [a] = decide(snap({ config: cfg, prs: [pr(1, { prCi: prCi() })] }));
   assert.equal(a.type, 'build');
+});
+
+import { classifyAttempt } from '../decide.mjs';
+const job = (conclusion, steps) => ({ conclusion, steps });
+const step = (name, conclusion) => ({ name, conclusion });
+
+test('classifyAttempt: runner and GitHub failures are infra, test failures are not', () => {
+  assert.equal(classifyAttempt('startup_failure', []), 'infra');
+  assert.equal(classifyAttempt('cancelled', []), 'infra');
+  // Runner lost: the job failed but none of its steps did.
+  assert.equal(classifyAttempt('failure', [job('failure', [step('Run tests', 'cancelled')])]), 'infra');
+  assert.equal(classifyAttempt('failure', [job('failure', [step('Set up job', 'failure')])]), 'infra');
+  assert.equal(classifyAttempt('failure', [job('failure', [step('Run actions/checkout@v7', 'failure')])]), 'infra');
+  // A real failure, with the matrix cancelling the other shard.
+  assert.equal(classifyAttempt('failure', [job('failure', [step('Run tests', 'failure')]), job('cancelled', [])]), 'fail');
+  // A lost shard makes the report job fail too: still infra, so it is retried.
+  assert.equal(classifyAttempt('failure', [job('failure', []), job('failure', [step('Check shards', 'failure')])]), 'infra');
+});
+
+const red = (history) => testFor(1, { run: run({ status: 'completed', conclusion: 'failure', attempt: history.length, history }) });
+
+test('infra failure: full re-run, without using the flake retry', () => {
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: red(['infra']) } }));
+  assert.equal(a.type, 'rerun');
+  assert.equal(a.full, true);
+  // A real failure after an infra one still gets its flake retry.
+  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'fail']) } }))[0].type, 'rerun');
+  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'fail', 'fail']) } }))[0].type, 'dequeue');
+});
+
+test('infra failure while GitHub reports an Actions incident: hold, keep the PR', () => {
+  const [a] = decide(snap({ actionsHealthy: false, prs: [pr(1)], tests: { 1: red(['infra', 'infra']) } }));
+  assert.equal(a.type, 'idle');
+  assert.match(a.reason, /holding #1/);
+});
+
+test('repeated infra failures while Actions is healthy: removed after the budget', () => {
+  assert.equal(decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra']) } }))[0].type, 'rerun');
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: red(['infra', 'infra', 'infra', 'infra']) } }));
+  assert.equal(a.type, 'dequeue');
+  assert.match(a.reason, /outside the tests/);
+});
+
+test('a queued run waits for a runner without a timeout', () => {
+  const t = testFor(1, { run: run({ status: 'queued', createdAt: ago(90), startedAt: ago(90) }) });
+  const [a] = decide(snap({ prs: [pr(1)], tests: { 1: t } }));
+  assert.equal(a.type, 'idle');
+  assert.match(a.reason, /waiting for a runner/);
+});
+
+test('a slow run during an Actions incident is cancelled but the PR stays', () => {
+  const t = testFor(1, { run: run({ startedAt: ago(25) }) });
+  assert.deepEqual(types(decide(snap({ actionsHealthy: false, prs: [pr(1)], tests: { 1: t } }))), ['cancel', 'idle']);
 });

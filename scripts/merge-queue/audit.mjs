@@ -1,21 +1,27 @@
 // Runs on every push to the default branch. Anything that did not land through
-// the queue App (a break-glass admin merge, a direct push) gets a bypass issue
-// and a CI run on the new head. Uses the workflow's own GITHUB_TOKEN, not the App key.
-import { readFileSync } from 'node:fs';
+// the queue App (a break-glass admin merge, a direct push) is recorded and gets a
+// CI run on the new head. Runs with the App token: CI started with GITHUB_TOKEN
+// would not wake the queue when it finishes, so a red main would go unnoticed.
+import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { github } from './github.mjs';
+import { isPaused, mainSha } from './snapshot.mjs';
+import { pause } from './execute.mjs';
 
 export function bypassReason(message) {
   return message.match(/^Bypass-reason:\s*(.+)$/im)?.[1].trim() ?? null;
 }
 
-export async function audit(gh, config, event, actor) {
+// Bypasses are recorded where people look for them (a comment on the PR, a
+// warning on the audit run), not as issues: an issue means someone must act.
+// The CI run started here is what matters; if it fails, checkMainRun pauses the queue.
+export async function audit(gh, config, event, actor, log = console.log) {
   // The push event names who pushed; queue merges are pushed by the App's bot user.
   // (The commit-to-PR endpoint omits merged_by, so it cannot be used for this.)
   const bot = `${config.appSlug}[bot]`;
   const pusher = event.pusher?.name ?? actor;
   if (pusher === bot) {
-    console.log('pushed by the queue App');
+    log('pushed by the queue App');
     return [];
   }
   const unqueued = [];
@@ -23,30 +29,53 @@ export async function audit(gh, config, event, actor) {
     const pulls = await gh.get(`/commits/${c.id}/pulls`);
     unqueued.push({ ...c, pr: pulls.find((p) => p.merge_commit_sha === c.id)?.number });
   }
-
-  if (unqueued.length) {
-    const short = event.after.slice(0, 7);
-    const body = [
-      `Pushed to \`${config.baseBranch}\` by @${pusher} without the merge queue.`,
-      '',
-      ...unqueued.map((c) => {
-        const reason = bypassReason(c.message) ?? '**missing** (add a `Bypass-reason:` trailer next time)';
-        return `- ${c.id.slice(0, 7)}${c.pr ? ` (#${c.pr})` : ''} ${c.message.split('\n')[0]}\n  Bypass-reason: ${reason}`;
-      }),
-      '',
-      `CI was started on ${short}. Close this issue once it is green and the reason is recorded.`,
-    ].join('\n');
-    await gh.req('POST', '/issues', {
-      title: `Queue bypass: ${short} pushed to ${config.baseBranch}`,
-      body,
-      labels: [config.labels.bypass],
-    });
-    await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref: config.baseBranch });
-    console.log(`opened bypass issue for ${unqueued.length} commit(s)`);
-  } else {
-    console.log('all commits landed through the queue');
+  if (!unqueued.length) {
+    log('all commits landed through the queue');
+    return [];
   }
+
+  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref: config.baseBranch });
+  const short = event.after.slice(0, 7);
+  for (const c of unqueued) {
+    const reason = bypassReason(c.message);
+    const line = `${c.id.slice(0, 7)} pushed to ${config.baseBranch} by ${pusher} without the merge queue. Bypass-reason: ${reason ?? 'missing'}`;
+    console.log(`::warning title=Merge queue bypass::${line}`);
+    log(`- ${c.id.slice(0, 7)}${c.pr ? ` (#${c.pr})` : ''} ${c.message.split('\n')[0]}: Bypass-reason: ${reason ?? '**missing**'}`);
+    if (c.pr) {
+      await gh.req('POST', `/issues/${c.pr}/comments`, {
+        body: [
+          `Merged into \`${config.baseBranch}\` by @${pusher} without the merge queue.`,
+          '',
+          `Bypass-reason: ${reason ?? '**missing** (add a `Bypass-reason:` line to the commit message next time)'}`,
+          '',
+          `CI was started on ${short}. If it fails, the queue pauses itself until ${config.baseBranch} is fixed.`,
+        ].join('\n'),
+      });
+    }
+  }
+  log(`CI started on ${short}`);
   return unqueued;
+}
+
+// Called for every completed CI run. A failed CI run on the base branch (started by
+// the audit or by land-now) means main is red: every queue test would fail, so the
+// queue pauses itself. Returns { paused: true } when it paused.
+export async function checkMainRun(gh, config, run, log = console.log) {
+  if (!run || run.head_branch !== config.baseBranch || run.event !== 'workflow_dispatch') return null;
+  if (!run.path?.endsWith(`/${config.ciWorkflow}`)) return null;
+  if (['success', 'cancelled', 'skipped'].includes(run.conclusion)) return null;
+  if (run.run_attempt <= config.flakeRetries) {
+    await gh.req('POST', `/actions/runs/${run.id}/rerun-failed-jobs`);
+    log(`CI failed on ${config.baseBranch} at ${run.head_sha.slice(0, 7)}, re-running failed jobs once`);
+    return null;
+  }
+  if ((await mainSha(gh, config)) !== run.head_sha) return null;
+  if (await isPaused(gh, config)) return null;
+  await pause(gh, config, 'the merge queue',
+    `CI failed on \`${config.baseBranch}\` at ${run.head_sha.slice(0, 7)} after a change that skipped the queue (${run.html_url}). ` +
+    `Every queue test would fail until it is fixed. Fix ${config.baseBranch} (for example with \`/queue land-now\`), then \`/queue resume\`.`);
+  log(`CI failed on ${config.baseBranch} at ${run.head_sha.slice(0, 7)}: queue paused`);
+  return { paused: true };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -54,5 +83,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const config = JSON.parse(readFileSync('.github/merge-queue.json', 'utf8'));
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
   const gh = github({ token: env.GH_TOKEN, repo: env.GITHUB_REPOSITORY, api: env.GITHUB_API_URL });
-  await audit(gh, config, event, env.GITHUB_ACTOR);
+  const lines = [];
+  await audit(gh, config, event, env.GITHUB_ACTOR, (l) => { console.log(l); lines.push(l); });
+  if (env.GITHUB_STEP_SUMMARY && lines.length) appendFileSync(env.GITHUB_STEP_SUMMARY, `### Merge queue audit\n\n${lines.join('\n')}\n`);
 }

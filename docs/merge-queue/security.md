@@ -19,7 +19,7 @@
 <summary><b>Branch protection still applies</b></summary>
 
 - **Required checks:** GitHub refuses the App's merge if a required check is failing. This was seen live when GitHub refused a merge of a red PR.
-- **Required approvals:** the App bypasses only "restrict updates" on main, never required reviews. GitHub refuses its merge of an unapproved PR, and the queue removes that PR.
+- **Required approvals:** if the repo requires them, they still apply. The App bypasses only "restrict updates" on main, never required reviews, so GitHub refuses its merge of an unapproved PR and the queue removes that PR.
 - **Signed commits:** API squash merges are signed by GitHub and show as Verified.
 - **Up to date:** this setting is turned off, since GitHub would refuse the queue's merges of PRs that are behind main. The combined test replaces it.
 
@@ -47,7 +47,7 @@
 <details>
 <summary><b>Overrides are recorded</b></summary>
 
-- **land-now** (maintainers, emergencies) skips only the queue's combined test. Checks, approvals and signatures still apply. It comments on the PR with who and why, then runs CI on main.
+- **land-now** (maintainers, emergencies) skips only the queue's combined test. Required checks, approvals and signatures still apply. It comments on the PR with who and why, then runs CI on main.
 - **Pushes to main from anyone but the App** get a comment on their PR and a CI run on main. If that CI fails, the queue pauses until main is fixed.
 - **Pauses** are `queue:paused` issues with a reason. Only the App's issues count, and only `resume` lifts a pause: an issue closed by hand is reopened.
 

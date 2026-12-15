@@ -208,9 +208,9 @@ test('a green queue run missing a named check does not merge', () => {
 });
 
 test('queueRunVerdict: skipped is fine as long as something ran', () => {
-  const names = ['Build', 'Backend Build'];
-  assert.equal(queueRunVerdict({ Build: done, 'Backend Build': { status: 'completed', conclusion: 'skipped' } }, names), null);
-  assert.match(queueRunVerdict({ Build: done, 'Backend Build': { status: 'completed', conclusion: 'failure' } }, names), /"Backend Build" did not pass/);
+  const names = ['Build', 'Lint'];
+  assert.equal(queueRunVerdict({ Build: done, Lint: { status: 'completed', conclusion: 'skipped' } }, names), null);
+  assert.match(queueRunVerdict({ Build: done, Lint: { status: 'completed', conclusion: 'failure' } }, names), /"Lint" did not pass/);
   assert.match(queueRunVerdict({ Build: done }, names), /did not report/);
 });
 

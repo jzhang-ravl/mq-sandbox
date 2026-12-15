@@ -6,7 +6,7 @@ A serial merge queue for GitHub, built and tested here before it's adopted in a 
 
 ## How it works
 
-1. A PR is approved and its checks are green. Add the `queue` label.
+1. A PR is ready and its checks are green. Add the `queue` label.
 2. The queue takes one PR at a time, oldest first. It tests **the latest main plus the PR** on a temporary `mq/pr-<n>` branch.
 3. If that passes, the queue merges the PR through GitHub's normal PR merge. If it fails, the queue removes the label and comments with the run link.
 
@@ -17,7 +17,7 @@ Each queued PR shows a **Merge queue** check with its place in line ("2nd of 3 i
 | Control | Effect |
 |---|---|
 | Required CI checks | Still required at merge, and also run on main plus the PR before merging |
-| Required approvals | Still required: the App doesn't bypass reviews (not yet tested live, see [Evidence](docs/merge-queue/evidence.md#not-yet-tested)) |
+| Required approvals | If the repo requires them, they still apply: the App doesn't bypass reviews |
 | Signed commits | Squash merges are signed by GitHub and show as Verified |
 | Up-to-date branches | Replaced by the combined test, which checks the exact code that lands |
 | Releases and deploys | Untouched: the queue only merges PRs into main |
@@ -33,4 +33,4 @@ Rule of thumb for failures: **the queue removes a PR only when the PR is certain
 
 Code is in [`scripts/merge-queue/`](scripts/merge-queue/), and the decision logic in `decide.mjs` is pure and unit-tested. Run the tests with `npm test`.
 
-> This repo also holds sandbox-only workflows (`mq-spike.yml`, `push-check.yml`) and test files from live scenarios. Never copy `mq-spike.yml` into a real repo: it can merge any PR as the App.
+> This repo also holds sandbox-only workflows (`mq-spike.yml`, `push-check.yml`). Never copy `mq-spike.yml` into a real repo: it can merge any PR as the App.

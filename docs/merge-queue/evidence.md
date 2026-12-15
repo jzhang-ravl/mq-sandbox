@@ -54,5 +54,5 @@ Each behaviour is backed by a live run in this repo, a unit test, or both. Unit 
 
 ## Not yet tested
 
-- **Required approvals.** GitHub refusing the App's merge of an unapproved PR hasn't been run live, because this repo doesn't require reviews. It's on the adoption checklist.
+- **Required approvals.** This repo doesn't require reviews, so GitHub refusing the App's merge of an unapproved PR hasn't been run live. If your repo requires reviews, check it before switching on.
 - **Self-wake.** The queue re-checking every minute while it waits has only been unit-tested.

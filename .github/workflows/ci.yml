@@ -1,4 +1,8 @@
 name: CI
+# The merge queue reads "(merge <sha>)" from PR run titles: that is the commit
+# CI actually tested (main at the time plus the PR). If main has not moved
+# since, the queue merges without another run.
+run-name: ${{ github.event_name == 'pull_request' && format('{0} (merge {1})', github.event.pull_request.title, github.sha) || 'CI' }}
 on:
   pull_request:
     branches: [main]

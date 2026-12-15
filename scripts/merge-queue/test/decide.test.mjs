@@ -221,3 +221,29 @@ test('after a final failure the in-flight PR is removed and the hotfix goes next
   const a = decide(snap({ prs: [pr(1), pr(2, { labels: ['queue:hotfix'] })], tests: { 1: t } }));
   assert.deepEqual(types(a), ['dequeue']);
 });
+
+const prCi = (over = {}) => ({ runId: 5, url: 'r5', base: 'main1', tree: 'ct1', checks: green, ...over });
+
+test('PR behind main whose own CI ran on current main merges without a queue run', () => {
+  const [a] = decide(snap({ prs: [pr(1, { prCi: prCi() })] }));
+  assert.equal(a.type, 'merge');
+  assert.equal(a.expectTree, 'ct1');
+  assert.match(a.via, /PR CI/);
+});
+
+test('PR CI on an older main is not enough', () => {
+  const [a] = decide(snap({ prs: [pr(1, { prCi: prCi({ base: 'main0' }) })] }));
+  assert.equal(a.type, 'build');
+});
+
+test('PR CI that skipped every queue check is not enough', () => {
+  const skipped = { Tests: { status: 'completed', conclusion: 'skipped', url: 'u' } };
+  const [a] = decide(snap({ prs: [pr(1, { prCi: prCi({ checks: skipped }) })] }));
+  assert.equal(a.type, 'build');
+});
+
+test('PR CI missing a queue check is not enough', () => {
+  const cfg = { ...config, queueChecks: ['Tests', 'Build'] };
+  const [a] = decide(snap({ config: cfg, prs: [pr(1, { prCi: prCi() })] }));
+  assert.equal(a.type, 'build');
+});

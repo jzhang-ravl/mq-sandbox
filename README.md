@@ -26,7 +26,7 @@ Any push to main that did not come through the queue App opens a `queue-bypass` 
 ## Files
 
 - `.github/merge-queue.json`: settings, always read from main. `mode` is `off`, `dry-run` or `on`.
-- `.github/workflows/merge-queue.yml`: runs the queue on labels, CI completion, `/queue` comments and every 10 minutes.
+- `.github/workflows/merge-queue.yml`: runs the queue on CI completion, PR events (via `merge-queue-trigger.yml`), `/queue` comments and every 10 minutes. It does not use `pull_request_target`.
 - `.github/workflows/merge-queue-audit.yml`: flags pushes to main that bypassed the queue.
 - `.github/workflows/ci.yml`: stub CI; fails only if `.ci/outcome` contains `fail`.
 - `.github/workflows/push-check.yml`, `mq-spike.yml`: one-off checks of App behaviour.

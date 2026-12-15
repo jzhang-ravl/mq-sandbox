@@ -1,11 +1,9 @@
 name: Merge queue
 on:
-  # pull_request_target runs from the default branch, so the merge-queue
-  # environment (main only) allows it. It never checks out or runs PR code.
-  pull_request_target:
-    types: [labeled, unlabeled, synchronize, ready_for_review, closed]
+  # workflow_run always runs from the default branch, so the merge-queue
+  # environment (main only) allows it. PR events arrive via the trigger workflow.
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Merge queue trigger]
     types: [completed]
   issue_comment:
     types: [created]

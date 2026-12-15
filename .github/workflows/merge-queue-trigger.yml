@@ -1,0 +1,15 @@
+# Wakes the merge queue on PR events. It does nothing itself: the queue
+# listens for this workflow's completion (workflow_run), which runs from the
+# default branch with access to the merge-queue environment. PR code never
+# gets near the App key, and no pull_request_target trigger is needed.
+name: Merge queue trigger
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize, ready_for_review, closed]
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "PR event ${{ github.event.action }}, merge queue will look again"

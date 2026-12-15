@@ -35,7 +35,10 @@ export function queueStatus(s, actions) {
     if (s.paused) d = { status: 'queued', title: `Queue paused (${pos} in line)` };
     else if (state === 'fail') d = { status: 'queued', title: `Waiting: this PR's checks are failing (${pos} in line)` };
     else if (state === 'pending') d = { status: 'queued', title: `Waiting for this PR's checks (${pos} in line)` };
-    else if (act?.pr === pr.number || test) d = { status: 'in_progress', title: upNow(act?.pr === pr.number ? act : null, test), url: test?.run?.url };
+    else if (act?.type === 'merge' && act.pr === pr.number && /^Refused since /.test(pr.statusCheck?.summary ?? '')) {
+      // Mid-retry of a "not yet" refusal: the check holds when the refusals started, so leave it.
+      d = { status: pr.statusCheck.status, title: pr.statusCheck.title };
+    } else if (act?.pr === pr.number || test) d = { status: 'in_progress', title: upNow(act?.pr === pr.number ? act : null, test), url: test?.run?.url };
     else d = { status: 'queued', title: `${pos} in line` };
     out[pr.number] = { sha: pr.headSha, current: pr.statusCheck, ...d };
   });

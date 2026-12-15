@@ -47,7 +47,7 @@ const NOT_YET = /base branch was modified|head branch was modified|(is|are) expe
 const REFUSED_SINCE = /^Refused since (\d{4}-\d\d-\d\dT[\d:.]+Z)/;
 
 export async function pause(gh, config, by, reason) {
-  await gh.req('POST', '/issues', {
+  return gh.req('POST', '/issues', {
     title: 'Merge queue paused',
     body: `Paused by ${by}: ${reason}\n\nResume once it is safe: run **Merge queue control** with \`resume\` (Actions tab), or close this issue.`,
     labels: [config.labels.paused],
@@ -111,6 +111,12 @@ async function build(gh, config, a, log) {
   } catch (e) {
     if (e.status !== 409) throw e;
     await gh.req('DELETE', `/git/refs/heads/${scratch}`).catch(ignore(404, 422));
+    // 409 also covers ruleset rejections ("Repository rule violations"): not the PR's fault.
+    if (!/merge conflict/i.test(e.message)) {
+      await pause(gh, config, 'the merge queue', `GitHub refused to build the test merge for #${a.pr}: ${e.message}. Check rulesets on ${config.testBranchPrefix}* branches; #${a.pr} keeps its place.`);
+      log(`#${a.pr}: test merge refused (${e.message}), queue paused`);
+      return false;
+    }
     await dequeue(gh, config, a.pr, `it conflicts with ${config.baseBranch}. Update your branch, then add the label again.`, undefined, a.head, a.statusCheck);
     return true;
   }
@@ -148,7 +154,8 @@ async function merge(gh, config, a, log) {
         log(`#${a.pr}: merge refused for ${Math.round(minutes)} minutes, queue paused`);
         return false;
       }
-      log(`#${a.pr}: GitHub refused the merge for now (${e.message}); trying again next run`);
+      log(`#${a.pr}: GitHub refused the merge for now (${e.message}); trying again shortly`);
+      a.wake = true;
       await setStatusCheck(gh, config, a.head, { status: 'in_progress', title: 'Up next: GitHub refused the merge for now, retrying', summary: `Refused since ${since}: ${e.message}`, current: a.statusCheck });
       return false;
     }
@@ -212,6 +219,11 @@ export async function execute(gh, config, a, log) {
     case 'dispatch':
       await dispatchCi(gh, config, testRef(config, a.pr));
       log(`#${a.pr}: ${a.reason}, CI dispatched again`);
+      return false;
+    case 'reopen':
+      await gh.req('PATCH', `/issues/${a.issue}`, { state: 'open' });
+      await comment(gh, a.issue, 'Reopened by the merge queue: only **Merge queue control** with `resume` (maintain access) can resume it.');
+      log(`pause issue #${a.issue} was closed by hand; reopened`);
       return false;
     case 'pause':
       await pause(gh, config, 'the merge queue', a.reason);

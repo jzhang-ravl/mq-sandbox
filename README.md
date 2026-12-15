@@ -14,9 +14,11 @@ Sandbox for a serial merge queue that runs as a GitHub Actions workflow with a G
   - A run waiting for a runner never times out, and a lost CI dispatch is sent again. In a full outage the queue can't run either, so nothing changes; it carries on at the next event.
   - A PR whose own checks are red keeps its label and is skipped until they pass (like auto-merge), since an outage can turn them red too.
   - A merge refusal that means "not yet" (main or the PR just moved, a check still reporting, GitHub still working out mergeability) is retried on the next run, for up to `refusalMinutes` (default: `ciTimeoutMinutes`); after that, or for a refusal the queue doesn't recognise, it pauses.
-  - A green queue run where the required checks didn't report or were all skipped proves nothing: the queue pauses (usually a CI config problem) rather than removing the PR.
+  - A green queue run where the required checks didn't report or were all skipped proves nothing: the queue pauses (usually a CI config problem) rather than removing the PR. So does a failed run whose queue checks all passed (some other job failed).
+  - A test merge GitHub refuses with anything but a merge conflict (for example a ruleset) pauses the queue.
+  - Waits that no event will end (CI dispatched but not started yet, a "not yet" merge refusal) are re-checked by the same run every minute for up to 7 minutes, so the queue doesn't depend on the schedule.
   - If the queue's own runs on main fail 4 times in a row over at least 20 minutes (a missing permission, a bug), it pauses with the error instead of failing silently. It can't catch failures before its script starts (an unreadable config, the token step): watch for failed Merge queue runs.
-- GitHub API reads are retried on 429 and 5xx. Writes are not; the next run re-reads the state and carries on.
+- GitHub API reads are retried on 429, 5xx and rate-limit 403s. Writes are not; the next run re-reads the state and carries on.
 - If main moves during a test, the PR is tested again.
 - The queue keeps no state of its own. Each run reads labels, `mq/*` branches and CI runs from GitHub, and takes the next step. Test merges are built on `mq/build-<pr>` and only then moved to `mq/pr-<pr>`, and a test commit counts only if its message names its own parents, so a half-built branch is rebuilt. A hand-pushed commit with the right message would still be tested and trusted, so in a real repo a ruleset should let only the App write `mq/*`.
 
@@ -36,7 +38,7 @@ Run **Merge queue control** from the Actions tab, or with `gh workflow run merge
 | `pause` (with `reason`), `resume` | maintain | Pause or resume. An open `queue:paused` issue is the pause; resume closes it and wakes the queue. |
 | `land-now` (with `pr` and `reason`) | maintain | Merge now without a queue test; comments on the PR and runs CI on main |
 
-Every request runs; none is dropped while the queue is busy. Closing the pause issue by hand also resumes the queue (at the next event).
+Every request runs; none is dropped while the queue is busy. Only the App's own pause issues count, and only `resume` lifts a pause: a pause issue closed by hand is reopened. land-now pauses the queue, waits for a running queue run to finish, merges, then resumes, so the two never merge at once.
 
 Any push to main that did not come through the queue App is recorded as a warning on the audit run and a comment on its PR, and gets a CI run on main (`merge-queue-audit.yml`). Add a `Bypass-reason:` trailer to break-glass commits. No issue is opened unless something needs doing: if CI on the current main fails twice after a bypass or `land-now`, the queue pauses itself (it checks on every run, not only when that CI run finishes, and doesn't pause twice for the same run) with a `queue:paused` issue, because every queue test would fail until main is fixed.
 

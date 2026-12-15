@@ -7,7 +7,8 @@ import { pathToFileURL } from 'node:url';
 import { github } from './github.mjs';
 import { loadConfig } from './config.mjs';
 import { isPaused, snapshot } from './snapshot.mjs';
-import { comment, deleteTestBranch, pause, removeLabels } from './execute.mjs';
+import { ControlTiming as timing } from './timing.mjs';
+import { comment, deleteTestBranch, dispatchCi, pause, removeLabels } from './execute.mjs';
 import { setStatusCheck, statusText } from './status.mjs';
 
 const RANK = { none: 0, read: 1, triage: 2, write: 3, maintain: 4, admin: 5 };
@@ -29,6 +30,17 @@ export async function wakeQueue(gh, config) {
   await gh.req('POST', `/actions/workflows/${config.queueWorkflow ?? 'merge-queue.yml'}/dispatches`, { ref: config.baseBranch });
 }
 
+async function waitForQueueIdle(gh, config, log) {
+  const file = config.queueWorkflow ?? 'merge-queue.yml';
+  for (let waited = 0; ; waited += timing.pollMs) {
+    const { workflow_runs: runs = [] } = await gh.get(`/actions/workflows/${file}/runs?status=in_progress&per_page=5`);
+    if (!runs.length) return;
+    if (waited >= timing.maxWaitMs) throw new ControlError('a queue run is still running after 5 minutes; nothing was merged. Try again.');
+    if (waited === 0) log('waiting for the running queue run to finish');
+    await timing.sleep(timing.pollMs);
+  }
+}
+
 async function landNow(gh, config, number, user, reason, log) {
   const pr = await gh.get(`/pulls/${number}`).catch((e) => {
     if (e.status === 404) return null;
@@ -40,15 +52,27 @@ async function landNow(gh, config, number, user, reason, log) {
     log(`mode is ${config.mode}: would land #${number} now without a queue test`);
     return;
   }
-  const res = await gh.req('PUT', `/pulls/${number}/merge`, {
-    merge_method: 'squash',
-    sha: pr.head.sha,
-    commit_title: `${pr.title} (#${number})`,
-  });
+  // Pause the queue and let any running queue run finish first, so the two never merge
+  // at the same moment (a queue merge could otherwise land on top of this one untested).
+  const ours = (await isPaused(gh, config)) ? null : await pause(gh, config, `@${user}`, `land-now of #${number} in progress. The queue resumes by itself when it is done.`);
+  let res;
+  try {
+    await waitForQueueIdle(gh, config, log);
+    res = await gh.req('PUT', `/pulls/${number}/merge`, {
+      merge_method: 'squash',
+      sha: pr.head.sha,
+      commit_title: `${pr.title} (#${number})`,
+    });
+  } finally {
+    if (ours) {
+      await gh.req('PATCH', `/issues/${ours.number}`, { state: 'closed' });
+      await wakeQueue(gh, config);
+    }
+  }
   await removeLabels(gh, config, number);
   await deleteTestBranch(gh, config, number);
   // CI on the new main: if it fails, the queue pauses itself (checkMain).
-  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref: config.baseBranch });
+  await dispatchCi(gh, config, config.baseBranch);
   await comment(gh, number, [
     `Landed by @${user} with merge queue control (land-now), without a queue test.`,
     '', `Reason: ${reason}`, '', `Commit: ${res.sha}`, '',

@@ -9,7 +9,8 @@ export class GitHubError extends Error {
 
 // GETs are retried on 429, 5xx and network errors (GitHub has short blips). Writes are
 // not: a write that timed out may have happened, and the next run re-reads the state.
-const RETRYABLE = (status) => status === 429 || status >= 500;
+// 403 is retried only for rate limits, never for a missing permission.
+const RETRYABLE = (e) => e.status === 429 || e.status >= 500 || (e.status === 403 && /rate limit/i.test(e.message));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function github({ token, repo, api = 'https://api.github.com', fetchImpl = fetch, retryDelays = [1000, 4000, 10000] }) {
@@ -27,7 +28,7 @@ export function github({ token, repo, api = 'https://api.github.com', fetchImpl 
       try {
         return await sendOnce(method, url, body);
       } catch (e) {
-        if (!retry || (e instanceof GitHubError && !RETRYABLE(e.status))) throw e;
+        if (!retry || (e instanceof GitHubError && !RETRYABLE(e))) throw e;
         await wait(retryDelays[attempt]);
       }
     }

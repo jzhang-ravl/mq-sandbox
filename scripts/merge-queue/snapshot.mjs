@@ -7,13 +7,23 @@ export async function mainSha(gh, config) {
   return (await gh.get(`/git/ref/heads/${config.baseBranch}`)).object.sha;
 }
 
-// The issue list can lag a just-closed issue, so confirm each hit directly.
+// The pause is the newest pause issue made by the App (Merge queue control and the
+// queue itself both use the App token), so a label on any other issue does nothing.
+// Closed by hand rather than by the App, it still counts: { paused, reopen }.
+export async function pauseState(gh, config) {
+  const bot = `${config.appSlug}[bot]`;
+  const listed = await gh.get(`/issues?state=all&labels=${encodeURIComponent(config.labels.paused)}&sort=created&direction=desc&per_page=20`);
+  const latest = listed.find((i) => i.user?.login === bot && !i.pull_request);
+  if (!latest) return { paused: false };
+  // The issue list can lag a just-closed issue, so confirm directly.
+  const fresh = await gh.get(`/issues/${latest.number}`);
+  if (fresh.state === 'open') return { paused: true };
+  if (fresh.closed_by && fresh.closed_by.login !== bot) return { paused: true, reopen: latest.number };
+  return { paused: false };
+}
+
 export async function isPaused(gh, config) {
-  const listed = await gh.get(`/issues?state=open&labels=${encodeURIComponent(config.labels.paused)}`);
-  for (const i of listed) {
-    if ((await gh.get(`/issues/${i.number}`)).state === 'open') return true;
-  }
-  return false;
+  return (await pauseState(gh, config)).paused;
 }
 
 export const queueChecksOf = (config) => config.queueChecks ?? config.requiredChecks;
@@ -127,7 +137,7 @@ async function testState(gh, config, ref) {
 
   const branch = encodeURIComponent(testRef(config, pr));
   const { workflow_runs: runs } = await gh.get(
-    `/actions/workflows/${config.ciWorkflow}/runs?branch=${branch}&head_sha=${commit.sha}&per_page=5`,
+    `/actions/workflows/${config.ciWorkflow}/runs?branch=${branch}&event=workflow_dispatch&head_sha=${commit.sha}&per_page=5`,
   );
   const r = runs[0];
   const checks = r?.status === 'completed' ? await latestChecks(gh, commit.sha, queueChecksOf(config)) : {};
@@ -172,5 +182,6 @@ export async function snapshot(gh, config, now = Date.now(), overrides = {}) {
     if (t) tests[t.pr] = t;
   }
 
-  return { config, now, paused: overrides.paused ?? (await isPaused(gh, config)), mainSha: main, prs, tests };
+  const pause = overrides.paused === undefined ? await pauseState(gh, config) : { paused: overrides.paused };
+  return { config, now, paused: pause.paused, reopenPause: pause.reopen, mainSha: main, prs, tests };
 }

@@ -6,7 +6,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { github } from './github.mjs';
 import { isPaused, mainSha } from './snapshot.mjs';
-import { pause, rerunRun as rerun } from './execute.mjs';
+import { dispatchCi, pause, rerunRun as rerun } from './execute.mjs';
 import { classifyAttempt } from './decide.mjs';
 import { loadConfig } from './config.mjs';
 
@@ -41,7 +41,7 @@ export async function audit(gh, config, event, actor, log = console.log) {
     return [];
   }
 
-  await gh.req('POST', `/actions/workflows/${config.ciWorkflow}/dispatches`, { ref: config.baseBranch });
+  await dispatchCi(gh, config, config.baseBranch);
   const short = event.after.slice(0, 7);
   for (const c of unqueued) {
     const reason = bypassReason(c.message);
